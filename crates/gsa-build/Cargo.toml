@@ -1,0 +1,17 @@
+[package]
+name = "gsa-build"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "makepkg orchestration: lane child entry, makepkg argv/env contract, prune strength 1, the PACMAN shim"
+
+[dependencies]
+gsa-model = { workspace = true }
+gsa-recipe = { workspace = true }
+gsa-topo = { workspace = true }
+gsa-sched = { workspace = true }
+
+[dev-dependencies]
+tar = { workspace = true }
+zstd = { workspace = true }

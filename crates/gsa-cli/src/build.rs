@@ -1,0 +1,3209 @@
+//! Real build execution (`gsa -B <targets…> [ranges…]`, contract §B.5, and
+//! `gsa -S <targets…> [ranges…]`, §B.4): the selection runs through
+//! `gsa-build` + `gsa-sched` — makepkg children in `exec`'d lane
+//! supervisors, topological dispatch over the build-order graph,
+//! host-derived budgets (`gsa-sched::budget`, docs/design/portability.md). `-B` is
+//! install-free; `-S` adds the post-build install hook (install-before-
+//! dependents, rule 11). Cone-stop is the default failure policy (§I.1);
+//! `--fail-fast` is the escape (§I.3).
+//!
+//! The run record (§H) is computed once after the machine settles and
+//! rendered three ways: the streaming dashboard lines during the run
+//! ([`render::render_event`]), the prose summary ([`render::render_run_prose`])
+//! and the `format: 2` machine block. Exit codes are §G.1's, computed from
+//! the same rows (`gsa_model::RunOutcome`).
+
+use crate::output::{legacy, line as output_line, Line};
+use std::collections::{BTreeSet, HashMap};
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
+
+use gsa_abi::{plan_waves, Subscriptions, TokenMove, WaveInputs};
+use gsa_fetch::candidacy::{classify as classify_candidacy, FetchCandidacy};
+use gsa_graph::Graph;
+use gsa_install::localdb::{pacman_db_root_for, LocalDb};
+use gsa_install::{preflight_installs, DecideMode, InstallRun};
+use gsa_model::{Group, OutcomeRow, PlanAction, PlanRow, RecipeId, RowStatus, RunOutcome};
+use gsa_recipe::toolchain;
+use gsa_recipe::RecipeDb;
+use gsa_sched::budget::{self, Baselines, Budget, Override};
+use gsa_sched::lock;
+use gsa_sched::machine::Policy;
+use gsa_sched::supervisor::{self, DependencyMode, PreSettle, PrefetchSetup, RunSetup, SupNode};
+use gsa_topo::ProjectConfig;
+
+use crate::args::Invocation;
+use crate::exit::{self, Exit, Refusal, RefusalClass};
+use crate::prepare::{self, CompilerFamily};
+use crate::profile_run::Profiles;
+use crate::select::{self, Ctx, Selection};
+use crate::{record, render};
+
+mod planning;
+
+/// The five build-run modifiers (§B.8): real on a `-B` build, deferred on
+/// every other spelling (the classifier consults this roster). The two
+/// fetch-ahead knobs (owner decision 1) ride along.
+pub const REAL_BUILD_FLAGS: [&str; 10] = [
+    "--fail-fast",
+    "--lanes",
+    "--jobs",
+    "--intensity",
+    "--state-dir",
+    "--build-dir",
+    "--no-build-dir-prompt",
+    "--no-prefetch",
+    "--prefetch-ahead",
+    "--toolchain",
+];
+
+/// What a `-S` build+install run additionally accepts (§B.8): the dynamic
+/// IgnorePkg registration switch and the target pacman.conf.
+pub const REAL_INSTALL_FLAGS: [&str; 14] = [
+    "--fail-fast",
+    "--lanes",
+    "--jobs",
+    "--intensity",
+    "--state-dir",
+    "--build-dir",
+    "--no-build-dir-prompt",
+    "--no-prefetch",
+    "--prefetch-ahead",
+    "--no-register-ignorepkg",
+    "--config",
+    "--toolchain",
+    "--with",
+    "--aur-pin",
+];
+
+/// `gsa -B <targets…> [ranges…]` — run the selection build-only. Returns the
+/// process exit code (§G.1) and writes every rendering through `out`/`err`.
+pub fn run_build(inv: &Invocation, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    exit::render(
+        run_build_with(inv, out, err, None, None, &Default::default(), None),
+        err,
+    )
+}
+
+/// `gsa -S <targets…> [ranges…]` (contract §B.4): the build pipeline plus
+/// install-before-dependents — each package's archives install through the
+/// post-build hook BEFORE any consumer compiles (`AGENTS.md` rule 11).
+/// Cluster `f` is force install (no same-version skip); cluster `c` prunes
+/// strength 1 first. Trailing `-- <pacman args…>` reach every transaction.
+pub fn run_build_install(inv: &Invocation, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let mode = if inv.modifiers.contains(&'f') {
+        DecideMode::Force
+    } else {
+        DecideMode::Checked
+    };
+    exit::render(
+        run_build_with(inv, out, err, Some(mode), None, &Default::default(), None),
+        err,
+    )
+}
+
+struct Replay<'a> {
+    id: &'a str,
+    saved: crate::recovery::SavedRun,
+    preview: bool,
+}
+
+pub(crate) fn replay(
+    request: &Invocation,
+    state_path: &Path,
+    id: &str,
+    saved: crate::recovery::SavedRun,
+    preview: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<i32, Exit> {
+    use crate::recovery::fresh;
+    let mut inv = saved.invocation.clone();
+    inv.state_dir = Some(
+        state_path
+            .to_str()
+            .ok_or_else(|| fresh(id, "state path is not UTF-8"))?
+            .into(),
+    );
+    inv.output_mode = if preview {
+        Some(crate::output::Mode::Machine)
+    } else {
+        request.output_mode
+    };
+    inv.dry_run = preview;
+    inv.color = request.color;
+    inv.no_build_dir_prompt = true;
+    if !matches!(inv.family, crate::args::Family::B | crate::args::Family::S)
+        || inv.action.is_some()
+        || inv.sync_first
+        || inv.standalone_root.is_some()
+    {
+        return Err(fresh(id, "the saved action cannot be replayed"));
+    }
+    let catalog = saved
+        .catalog
+        .as_ref()
+        .map(|(url, digest)| {
+            crate::catalog::load_for_build_with_pin(url, Some(digest))
+                .map_err(|error| fresh(id, error))
+        })
+        .transpose()?;
+    let install = (inv.family == crate::args::Family::S).then(|| {
+        if inv.modifiers.contains(&'f') {
+            DecideMode::Force
+        } else {
+            DecideMode::Checked
+        }
+    });
+    run_build_with(
+        &inv,
+        out,
+        err,
+        install,
+        catalog,
+        &Default::default(),
+        Some(Replay { id, saved, preview }),
+    )
+}
+
+/// `Ok(code)` is a computed run code (§G.1's outcome classes); `Err(exit)` is
+/// a gate that refused before the run existed — the ONE renderer maps it.
+fn run_build_with(
+    inv: &Invocation,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    install: Option<DecideMode>,
+    locked_catalog: Option<crate::catalog::Catalog>,
+    updates: &crate::external::Updates,
+    replay: Option<Replay<'_>>,
+) -> Result<i32, Exit> {
+    use crate::recovery::{self, SavedRun};
+    let preview = replay.as_ref().is_some_and(|replay| replay.preview);
+    let recoverable = inv.action.is_none() && inv.standalone_root.is_none();
+    // ── the run's compiler family (§B.11) ────────────────────────────────
+    pin_toolchain(inv)?;
+    // The record's wall clock (§H.2 amendment): captured before the first
+    // resolution, so a long preflight is inside the run's span.
+    let run_started = gsa_model::epoch_now();
+    // The build-dir answer (a `--build-dir` flag or the prompt's) is written
+    // back into this run's invocation so the run record's continuation
+    // restates the tree this run actually built into (§J.2/§H.2).
+    let mut owned = inv.clone();
+    let inv = &mut owned;
+    // ── selection is mandatory (contract §B.1) ───────────────────────────
+    if inv.targets.is_empty() {
+        return Err(Exit::Usage(
+            "selection is mandatory: a build never starts without a selection".to_string(),
+        ));
+    }
+    // ── syntactic budget checks (§G.1): argv/env only, no workspace ──────
+    preflight_budget_syntax(inv)?;
+
+    // ── read-only workspace probe, then the usage preflight (§B.10, §G.1) ─
+    // Everything the argv can be wrong about answers rc 2 BEFORE the
+    // privilege gate and BEFORE any store fetch or state write. A standalone
+    // target staged its own workspace (plan W4); otherwise the probe is
+    // read-only (`fetch: false`) and a host with no workspace yet preflights
+    // nothing, so the gate answers rc 3 instead of dying in an unprivileged
+    // state write (round-2 audit, F-R2-C-01).
+    let catalog_url = if let Some(replay) = &replay {
+        replay.saved.catalog.as_ref().map(|(url, _)| url.clone())
+    } else if inv.standalone_root.is_none() {
+        crate::catalog::manifest_url().map_err(Exit::Usage)?
+    } else {
+        None
+    };
+    if catalog_url.is_none() && std::env::var_os("GSA_RECIPE_CATALOG_SHA256").is_some() {
+        return Err(Exit::Usage(
+            "a pinned build requires recipe_manifest_url".into(),
+        ));
+    }
+    let allow_external = install.is_some() && inv.action.is_none() && inv.standalone_root.is_none();
+    let local_root = catalog_url
+        .is_none()
+        .then(|| match &replay {
+            Some(replay) => replay
+                .saved
+                .workspace
+                .clone()
+                .ok_or_else(|| recovery::fresh(replay.id, "saved workspace is missing")),
+            None => crate::resolve_workspace(inv),
+        })
+        .transpose()?;
+    let local_project = local_root
+        .as_ref()
+        .map(|root| gsa_topo::load_project(root).map_err(|error| Exit::Usage(error.to_string())))
+        .transpose()?;
+    let local_graph = local_project
+        .as_ref()
+        .map(|project| {
+            Graph::build(&project.topology.records)
+                .map_err(|error| Exit::Usage(format!("recipe topology: {error}")))
+        })
+        .transpose()?;
+    let local_db = match (&local_root, &local_graph) {
+        (Some(root), Some(graph)) => Some(
+            RecipeDb::load(root, graph.records())
+                .map_err(|error| Exit::Usage(error.to_string()))?,
+        ),
+        _ => None,
+    };
+    let mut draft = None;
+    let mut local_sets = None;
+    if let (Some(project), Some(graph), Some(db)) = (&local_project, &local_graph, &local_db) {
+        let ctx = Ctx {
+            project,
+            graph,
+            db,
+            user_sets: select::load_user_sets(inv).map_err(select::user_sets_exit)?,
+        };
+        if !allow_external || !crate::external::has_missing_targets(&ctx, inv) {
+            let resolved = select::resolve_selection(&ctx, &inv.targets, &inv.ranges, inv.leaf)
+                .map_err(|error| error.into_exit())?;
+            crate::write_notes(err, resolved.notes());
+            draft = Some(resolved);
+        }
+        let _ = resolve_budget(inv, project, 0).map_err(Exit::Usage)?;
+        local_sets = Some(ctx.user_sets);
+    }
+    let prefetch_ahead = resolve_prefetch(inv).map_err(Exit::Usage)?;
+    let mut cfg = prepare::pass_config(inv).map_err(Exit::Usage)?;
+
+    // ── privilege gate (contract §B.10; after every usage preflight) ─────
+    if !preview
+        && let Some(exit) = crate::privilege_gate(
+            &inv.spelling(),
+            crate::invocation_privilege(inv, &crate::Command::Build),
+            err,
+        )
+    {
+        return Err(exit);
+    }
+
+    // ── the run's workspace (§B.10): a mutating run may fetch the store ───
+    let catalog = match locked_catalog {
+        Some(catalog) => Some(catalog),
+        None => catalog_url
+            .as_deref()
+            .map(|url| crate::catalog::resolve_for_build(url, err))
+            .transpose()
+            .map_err(Exit::Usage)?,
+    };
+    let root = local_root.unwrap_or_default();
+    let catalog_project = catalog
+        .as_ref()
+        .map(|catalog| {
+            cfg.catalog = catalog.policies();
+            catalog.project(&root).map_err(Exit::Usage)
+        })
+        .transpose()?;
+    let base_project = catalog_project
+        .as_ref()
+        .or(local_project.as_ref())
+        .expect("resolved workspace");
+    let catalog_graph = catalog_project
+        .as_ref()
+        .map(|project| {
+            Graph::build(&project.topology.records)
+                .map_err(|error| Exit::Usage(format!("recipe topology: {error}")))
+        })
+        .transpose()?;
+    let base_graph = catalog_graph
+        .as_ref()
+        .or(local_graph.as_ref())
+        .expect("resolved graph");
+    let catalog_db = catalog
+        .as_ref()
+        .map(|catalog| {
+            catalog
+                .recipe_db(&root, base_graph.records())
+                .map_err(|error| Exit::Usage(error.to_string()))
+        })
+        .transpose()?;
+    let base_db = catalog_db
+        .as_ref()
+        .or(local_db.as_ref())
+        .expect("resolved recipes");
+    let mut profiles = Profiles::load(inv, base_graph.records()).map_err(Exit::Usage)?;
+    profiles.check_replay(inv).map_err(Exit::refuse_note)?;
+    let base_db = profiles.overlay_db(base_db.clone());
+    let base_ctx = Ctx {
+        project: base_project,
+        graph: base_graph,
+        db: &base_db,
+        user_sets: match local_sets {
+            Some(sets) => sets,
+            None => select::load_user_sets(inv).map_err(select::user_sets_exit)?,
+        },
+    };
+    let mut external = if allow_external || profiles.has_overlays() {
+        if let Some(replay) = &replay {
+            crate::external::plan_context_pinned(
+                &base_ctx,
+                inv,
+                catalog.as_ref(),
+                !allow_external,
+                &replay.saved.external_pins,
+                err,
+            )
+            .map_err(|error| {
+                let message = match error.0 {
+                    Exit::Usage(message) => message,
+                    Exit::Refuse(refusal) => refusal.note.join("\n"),
+                };
+                recovery::fresh(replay.id, message)
+            })?
+        } else {
+            crate::external::plan_context(
+                &base_ctx,
+                inv,
+                catalog.as_ref(),
+                updates,
+                !allow_external,
+                err,
+            )
+            .map_err(|error| error.0)?
+        }
+    } else {
+        crate::external::ExternalPlan::default()
+    };
+    cfg.external.extend(external.recipes.keys().cloned());
+    let overlay_project = external
+        .overlay_project(base_project)
+        .map_err(Exit::Usage)?;
+    let overlay_graph = overlay_project
+        .as_ref()
+        .map(|project| {
+            Graph::build(&project.topology.records)
+                .map_err(|error| Exit::Usage(format!("recipe topology: {error}")))
+        })
+        .transpose()?;
+    let overlay_db = overlay_graph
+        .as_ref()
+        .map(|graph| {
+            external
+                .overlay_db(&base_db, graph, base_graph.records().len())
+                .map_err(Exit::Usage)
+        })
+        .transpose()?;
+    let project = overlay_project.as_ref().unwrap_or(base_project);
+    let graph = overlay_graph.as_ref().unwrap_or(base_graph);
+    let db = overlay_db.as_ref().unwrap_or(&base_db);
+    let ctx = Ctx {
+        project,
+        graph,
+        db,
+        user_sets: base_ctx.user_sets,
+    };
+    // The draft resolved against the probe stands: the probe already reached
+    // this root (a fetch only happens when the probe found none), so the
+    // notes are printed exactly once.
+    let draft = match draft {
+        Some(draft) => draft,
+        None => {
+            let draft = select::resolve_selection(&ctx, &inv.targets, &inv.ranges, inv.leaf)
+                .map_err(|error| error.into_exit())?;
+            crate::write_notes(err, draft.notes());
+            draft
+        }
+    };
+
+    let planning::Planning {
+        mut selection,
+        state_dir,
+        result,
+        ..
+    } = planning::assess(
+        &ctx,
+        Some(draft),
+        inv,
+        &mut external,
+        if preview {
+            planning::Mode::Plan
+        } else {
+            planning::Mode::Live
+        },
+        out,
+        err,
+    )?;
+    // The refusal record also owes resolved budgets. Usage outranks refusal.
+    let (budget, warnings) =
+        resolve_budget(inv, project, selection.listed.len()).map_err(Exit::Usage)?;
+    if !matches!(result, Err(RefusalClass::StartupRefused)) {
+        for warning in &warnings {
+            let _ = writeln!(err, "{warning}");
+        }
+    }
+    let with_archives = match result {
+        Ok(archives) => archives,
+        Err(class) => {
+            return Err(refuse_before_dispatch(
+                inv, &selection, &budget, &state_dir, out, err, class,
+            ));
+        }
+    };
+    let recovered = replay
+        .as_ref()
+        .map(|replay| recovery::reconcile(&replay.saved, &state_dir, replay.id))
+        .transpose()?;
+    if let Some(recovered) = &recovered {
+        let already_done = recovered
+            .completed
+            .keys()
+            .filter(|recipe| {
+                graph.index_of(recipe).is_some()
+                    && !selection
+                        .listed
+                        .iter()
+                        .any(|(_, listed)| listed.as_str() == recipe.as_str())
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        prepare::merge_prerequisites(&mut selection, &already_done, graph);
+    }
+    let recovery_workspace = local_project.as_ref().map(|project| project.root.clone());
+    let recovery_order: Vec<_> = selection
+        .listed
+        .iter()
+        .map(|(_, id)| id.to_string())
+        .collect();
+    let external_pins = external.replay_pins();
+    if let Some(replay) = &replay
+        && replay.saved.order != recovery_order
+    {
+        return Err(recovery::fresh(
+            replay.id,
+            format!(
+                "resolved order changed from [{}] to [{}]",
+                replay.saved.order.join(", "),
+                recovery_order.join(", ")
+            ),
+        ));
+    }
+    let selected_profiles = match profiles.select(inv, &selection, err) {
+        Ok(profiles) => profiles,
+        Err(error) => {
+            let _ = writeln!(err, "{}", output_line(Line::Error, error));
+            return Err(refuse_before_dispatch(
+                inv,
+                &selection,
+                &budget,
+                &state_dir,
+                out,
+                err,
+                RefusalClass::StartupRefused,
+            ));
+        }
+    };
+    cfg.protected_profiles = profiles.protected(&selected_profiles);
+    external.describe(&selection, err);
+    if let Err(message) = external.authorize(&selection, inv, err) {
+        let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", &message));
+        return Err(refuse_before_dispatch(
+            inv,
+            &selection,
+            &budget,
+            &state_dir,
+            out,
+            err,
+            RefusalClass::StartupRefused,
+        ));
+    }
+    // Install preflight (contract §K.3): an install run whose installs
+    // cannot succeed non-interactively refuses BEFORE any build (§G.1 rc 3).
+    if install.is_some()
+        && !preview
+        && let Err(message) = preflight_installs(inv.config.as_deref().map(Path::new))
+    {
+        let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", &message));
+        return Err(refuse_before_dispatch(
+            inv,
+            &selection,
+            &budget,
+            &state_dir,
+            out,
+            err,
+            RefusalClass::PreflightRefused,
+        ));
+    }
+    if !preview && let Err(message) = lock::ensure_state_dirs(&state_dir, err) {
+        let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", &message));
+        return Err(refuse_before_dispatch(
+            inv,
+            &selection,
+            &budget,
+            &state_dir,
+            out,
+            err,
+            RefusalClass::StartupRefused,
+        ));
+    }
+    let run_id = supervisor::run_id_now();
+    let _run_lock = match replay
+        .is_none()
+        .then(|| lock::acquire_run_lock(&state_dir))
+        .transpose()
+    {
+        Ok(lock) => lock,
+        Err(message) => {
+            let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", &message));
+            return Err(refuse_before_dispatch(
+                inv,
+                &selection,
+                &budget,
+                &state_dir,
+                out,
+                err,
+                RefusalClass::StartupRefused,
+            ));
+        }
+    };
+    // Startup orphan sweep (§K.3): dead runs' lane jobs and stale artifacts.
+    let worker_lease = if preview {
+        None
+    } else {
+        lock::reap_dead_run_lanes(&state_dir, err).map_err(Exit::refuse_note)?;
+        let lease = lock::acquire_worker_lease(&state_dir).map_err(Exit::refuse_note)?;
+        lock::sweep_orphans(&state_dir, &run_id, err);
+        Some(lease)
+    };
+
+    // The PACMAN shim (§K.3): makepkg's own dependency installs share the
+    // transaction lock and run through `sudo -n` — the engine never prompts.
+    // The run's `--config` rides it too: the shim is the only choke point for
+    // makepkg's `-T`/`-S --asdeps`, so without it a dependency installed in
+    // the named database read as missing and a satisfiable build was
+    // refused (round-1 review, `I1-sol-4`).
+    if !preview
+        && let Err(message) =
+            gsa_build::shim::ensure_pacman_shim(&state_dir, inv.config.as_deref().map(Path::new))
+    {
+        let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", &message));
+        return Err(refuse_before_dispatch(
+            inv,
+            &selection,
+            &budget,
+            &state_dir,
+            out,
+            err,
+            RefusalClass::StartupRefused,
+        ));
+    }
+
+    // Local remediation candidates (owner rule 2026-10-02): every possible
+    //    remediation target not already in the selection, in force-queue
+    //    order — the broken consumer first, then the `core` roster (the
+    //    escalated chain's order, fish `_GROUP_core`).
+    let core_members: Vec<String> = graph
+        .records()
+        .iter()
+        .filter(|record| record.groups.contains(&Group::Core))
+        .map(|record| record.id.as_str().to_string())
+        .collect();
+    let mut latents: Vec<String> = Vec::new();
+    let triggers = ["llvm-git", "llvm-libs-git"];
+    if install.is_some()
+        && selection
+            .listed
+            .iter()
+            .any(|(_, id)| triggers.contains(&id.as_str()))
+    {
+        for id in std::iter::once("rust-git".to_string()).chain(core_members.iter().cloned()) {
+            if catalog.is_none()
+                && external.recipes.is_empty()
+                && graph.index_of(id.as_str()).is_some()
+                && !selection.listed.iter().any(|(_, sel)| sel.as_str() == id)
+                && !latents.contains(&id)
+            {
+                latents.push(id);
+            }
+        }
+    }
+
+    let flat_workspace = inv.standalone_root.is_none()
+        && !root.as_os_str().is_empty()
+        && gsa_model::config::is_flat_recipe_store(&root);
+    if flat_workspace {
+        cfg.workspace = Some(root.clone());
+        cfg.catalog = crate::catalog::local_policies(
+            &root,
+            &project.topology,
+            db,
+            selection.listed.iter().map(|(_, id)| id.to_string()),
+        )
+        .map_err(Exit::Usage)?;
+    }
+    let staged = if catalog.is_some()
+        || flat_workspace
+        || !external.recipes.is_empty()
+        || !selected_profiles.is_empty()
+    {
+        crate::catalog::stage_with_profiles(
+            catalog.as_ref(),
+            selection
+                .listed
+                .iter()
+                .map(|(_, id)| id.to_string())
+                .chain(latents.iter().cloned()),
+            &project.topology,
+            &external,
+            (catalog.is_none() && !root.as_os_str().is_empty()).then_some(root.as_path()),
+            crate::prompt::interactive(inv.machine_requested()),
+            err,
+            &selected_profiles,
+        )
+        .map(Some)
+    } else {
+        Ok(None)
+    };
+    let staged = match staged {
+        Ok(staged) => staged,
+        Err(message) => {
+            let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", &message));
+            return Err(refuse_before_dispatch(
+                inv,
+                &selection,
+                &budget,
+                &state_dir,
+                out,
+                err,
+                RefusalClass::StartupRefused,
+            ));
+        }
+    };
+    let root = staged
+        .as_ref()
+        .map_or(root, |staged| staged.path().to_path_buf());
+
+    // ── prune strength 1 first (§B.5 cluster letter `c`) ─────────────────
+    if inv.modifiers.contains(&'c') {
+        let mut report = gsa_build::clean::CleanReport::default();
+        // §J.2/§J.3's one layout error policy: the shared-PKGDEST leg needs
+        // the layout, and a failure is fatal for the run — never a silent
+        // prune of only the recipe-dir trees (`.ok()` swallowed the error
+        // and the prune quietly stopped covering the cache).
+        let base_layout = match gsa_model::config::build_layout_for_run() {
+            Ok(layout) => layout,
+            Err(message) => {
+                let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", &message));
+                return Err(refuse_before_dispatch(
+                    inv,
+                    &selection,
+                    &budget,
+                    &state_dir,
+                    out,
+                    err,
+                    RefusalClass::StartupRefused,
+                ));
+            }
+        };
+        for (_, id) in &selection.listed {
+            let record = graph.record(graph.index_of(id.as_str()).expect("selection ids resolve"));
+            let recipe_dir = root.join(&record.path);
+            // W4: the prune also covers the recipe's cache trees and its
+            // archives in the shared PKGDEST (names from the committed
+            // .SRCINFO — the same truth the gate seeds from).
+            let mut pkgbase: String = id.to_string();
+            let mut outputs: Vec<String> = Vec::new();
+            let info = if catalog.is_some() && !external.recipes.contains_key(id.as_str()) {
+                db.get(id.as_str()).and_then(|meta| meta.srcinfo.clone())
+            } else {
+                let srcinfo = recipe_dir.join(".SRCINFO");
+                std::fs::read_to_string(&srcinfo).ok().and_then(|text| {
+                    gsa_recipe::parse_srcinfo(&text, &srcinfo.display().to_string()).ok()
+                })
+            };
+            if let Some(info) = info {
+                if let Some(base) = info.pkgbase {
+                    pkgbase = base;
+                }
+                outputs = if info.pkgnames.is_empty() {
+                    vec![pkgbase.clone()]
+                } else {
+                    info.pkgnames
+                };
+            }
+            let layout = match gsa_model::custom_build::read_policy(&recipe_dir) {
+                Ok(Some(policy)) => base_layout
+                    .for_profile(&policy.digest)
+                    .map_err(Exit::refuse_note)?,
+                Ok(None) => base_layout.clone(),
+                Err(error) => return Err(Exit::refuse_note(error)),
+            };
+            gsa_build::clean::clean_recipe(
+                &root,
+                &recipe_dir,
+                &pkgbase,
+                &outputs,
+                Some(&layout),
+                &mut report,
+            );
+        }
+        for removed in &report.removed {
+            let _ = writeln!(
+                err,
+                "{}",
+                output_line(Line::Note, format!("pruned {removed}"))
+            );
+        }
+        for error in &report.errors {
+            let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", error));
+        }
+    }
+
+    // ── the pre-dispatch decision pass (contract §B.4/§B.8) ──────────────
+    // 1. the toolchain PREFLIGHT (owner rule 2026-09-25): a broken rustc
+    //    refuses before anything builds (§G.1 rc 3) unless
+    //    `--allow-broken-rustc` — that escape hatch is for runs that compile
+    //    no Rust, never a way past a real ABI mismatch (the MID-RUN trigger
+    //    in the supervisor always engages).
+    if !preview && !inv.allow_broken_rustc {
+        match toolchain::rustc_sanity_probe(&probe_scratch()) {
+            toolchain::ProbeStatus::Ok => {}
+            toolchain::ProbeStatus::Skipped { reason } => {
+                let _ = writeln!(
+                    err,
+                    "{}",
+                    output_line(Line::Note, format!("rustc sanity probe skipped ({reason})"))
+                );
+            }
+            toolchain::ProbeStatus::Failed { detail } => {
+                let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", &detail));
+                let _ = writeln!(err, "{}", toolchain::remediation_refusal_text());
+                return Err(refuse_before_dispatch(
+                    inv,
+                    &selection,
+                    &budget,
+                    &state_dir,
+                    out,
+                    err,
+                    RefusalClass::PreflightRefused,
+                ));
+            }
+        }
+    }
+    let recovery_ids = selection
+        .listed
+        .iter()
+        .map(|(_, id)| id.clone())
+        .collect::<Vec<_>>();
+    let mut input_capture = crate::recovery_inputs::Capture::default();
+    let capture_inputs = |capture: &mut crate::recovery_inputs::Capture, phase| {
+        capture.capture(
+            &root,
+            graph,
+            &recovery_ids,
+            cfg.srcdest.as_deref(),
+            inv.config.as_deref().map(Path::new),
+            phase,
+        )
+    };
+    let mut landed = BTreeSet::new();
+    let mut saved = if recoverable {
+        let mut request = inv.clone();
+        if !request.external_targets.is_empty() {
+            request.targets = std::mem::take(&mut request.external_targets);
+        }
+        if let Some(conf) = &request.config {
+            let conf =
+                std::path::absolute(conf).map_err(|error| Exit::refuse_note(error.to_string()))?;
+            request.config = Some(
+                conf.to_str()
+                    .ok_or_else(|| Exit::Usage("recovery pacman config path is not UTF-8".into()))?
+                    .into(),
+            );
+        }
+        request.build_dir = Some(
+            gsa_model::config::build_layout_for_run()
+                .map_err(Exit::refuse_note)?
+                .root
+                .to_str()
+                .ok_or_else(|| Exit::Usage("recovery build path is not UTF-8".into()))?
+                .into(),
+        );
+        // The original cleanup already ran. Preserve the cache on replay.
+        request.modifiers.retain(|modifier| *modifier != 'c');
+        let mut inputs = capture_inputs(&mut input_capture, crate::recovery_inputs::Phase::Staged);
+        if replay.is_some() {
+            input_capture.probe(&mut inputs, &BTreeSet::new(), !inv.skip_built);
+        }
+        let mut next = SavedRun::new(request, recovery_order, inputs);
+        next.catalog = catalog
+            .as_ref()
+            .zip(catalog_url.as_ref())
+            .map(|(catalog, url)| (url.clone(), catalog.digest.clone()));
+        next.workspace = recovery_workspace;
+        next.external_pins = external_pins;
+        next.force_installs = next
+            .order
+            .iter()
+            .filter(|id| updates.contains_recipe(id))
+            .cloned()
+            .collect();
+        next.stock_pins = if preview {
+            crate::stock::lookup(inv.config.as_deref(), &inv.with)
+                .and_then(|members| members.cached_archives())
+                .and_then(|archives| recovery::stock_pins(&archives))
+        } else {
+            recovery::stock_pins(&with_archives)
+        };
+
+        if let Some(replay) = &replay {
+            let recovered = recovered.expect("recovery was reconciled");
+            landed = recovered.packages;
+            next.force_installs = replay.saved.force_installs.clone();
+            recovery::compare(replay.id, &replay.saved.inputs, &next.inputs, &landed)?;
+            recovery::compare_stock(replay.id, &replay.saved, &next)?;
+            next.parent = Some(replay.id.into());
+            next.completed = recovered.completed;
+            next.reusable =
+                recovery::reusable_archives(&replay.saved, graph, &root, &next.completed);
+            next.installed_from = recovered.installed_from;
+            if preview {
+                recovery::render_preview(replay.id, &next, graph, &root, out)?;
+                return Ok(0);
+            }
+        }
+        Some(next)
+    } else {
+        None
+    };
+
+    // 2. the version-sync + freshness pass (one pass, canonical order).
+    for line in &cfg.notes {
+        let _ = writeln!(err, "{}", output_line(Line::Note, line));
+    }
+    if crate::output::is_human() {
+        let _ = writeln!(
+            err,
+            "{}",
+            output_line(Line::Step, "Checking recipe inputs...")
+        );
+    }
+    let prepared = prepare::prepare_all(&root, &state_dir, graph, &selection, &cfg);
+    for prep in &prepared.packages {
+        for line in &prep.log {
+            let _ = writeln!(err, "{}", output_line(Line::Note, line));
+        }
+    }
+    // 3. a fail-closed refusal (integrity stop / named sync refusal) aborts
+    //    BEFORE any makepkg (§G.1 rc 3): the offending row fails, every
+    //    other row is `never-started - - startup-refused`, plan rows keep
+    //    the planned action.
+    if let Some(at) = prepared.first_refusal() {
+        if let Some(diagnosis) = &prepared.packages[at].diagnosis {
+            let _ = writeln!(
+                err,
+                "{}",
+                legacy(Line::Error, "gsa: ", render::render_diagnosis(diagnosis))
+            );
+        }
+        return Err(refuse_prepared(
+            inv, &selection, &budget, &state_dir, &prepared, at, out, err,
+        ));
+    }
+    if let Some(saved) = &mut saved {
+        let deferred = prepared
+            .packages
+            .iter()
+            .zip(&recovery_ids)
+            .filter(|(prep, _)| matches!(prep.plan, crate::prepare::NodePlan::Defer { .. }))
+            .map(|(_, id)| id.as_str().to_owned())
+            .collect();
+        let mut inputs = capture_inputs(
+            &mut input_capture,
+            crate::recovery_inputs::Phase::Prepared(&deferred),
+        );
+        input_capture.probe(&mut saved.inputs, &deferred, !inv.skip_built);
+        input_capture.probe(&mut inputs, &deferred, !inv.skip_built);
+        saved.prepared = Some(inputs);
+        if let Some(replay) = &replay {
+            let baseline = replay.saved.prepared.as_ref().ok_or_else(|| {
+                recovery::fresh(replay.id, "prepared recipe inputs were not recorded")
+            })?;
+            recovery::compare(
+                replay.id,
+                baseline,
+                saved.prepared.as_ref().expect("captured inputs"),
+                &landed,
+            )?;
+        }
+    }
+    // 4. per-node pre-settlements (§B.8) ride the supervisor's nodes: a
+    //    `--skip` claim settles at readiness (register+install hooks, no
+    //    lane), a deferral settles before dispatch (its cone parks).
+    let mut pre: std::collections::BTreeMap<String, crate::prepare::NodePlan> =
+        std::collections::BTreeMap::new();
+    for (prep, (_, id)) in prepared.packages.iter().zip(&selection.listed) {
+        if matches!(
+            prep.plan,
+            crate::prepare::NodePlan::Skip { .. } | crate::prepare::NodePlan::Defer { .. }
+        ) {
+            pre.insert(id.as_str().to_string(), prep.plan.clone());
+        }
+    }
+    // 5. the host-prerequisite gate (R2-maya-2): a build that cannot START is
+    //    not a failed build. makepkg's own `check_software` refuses at setup
+    //    without `fakeroot`, and a lane could only report that as
+    //    `build-failed` — rc 4, the code for a real compile failure, with the
+    //    cause buried in the package log — so the operator's instinct is to
+    //    rebuild, which loops. Ask makepkg's question on the PATH a lane
+    //    inherits and refuse pre-dispatch naming the tool, exactly as an
+    //    absent compiler is named (§G.1 rc 3, the full record). No build means
+    //    no prerequisite: a run whose every node is pre-settled (skip /
+    //    defer) spawns no makepkg and must not refuse.
+    let mut nodes =
+        build_nodes(&root, graph, &selection, &pre, &latents, err).map_err(Exit::refuse_note)?;
+    if let Some(saved) = &saved {
+        for node in &mut nodes {
+            if saved.completed.contains_key(node.id.as_str()) {
+                node.pre = Some(PreSettle::Recovered);
+            } else if saved.reusable.contains_key(node.id.as_str()) {
+                node.pre = Some(PreSettle::ResumeArchive);
+            }
+        }
+    }
+    let runnable = supervisor::initial_builds(&nodes);
+    if !runnable.is_empty() {
+        let mut families = Vec::new();
+        for index in runnable {
+            let node = &nodes[index];
+            let idx = graph
+                .index_of(node.id.as_str())
+                .expect("selection ids resolve");
+            let family = match prepare::resolve_toolchain(
+                node.id.as_str(),
+                graph.record(idx).toolchain(),
+                &node.recipe_dir,
+            ) {
+                CompilerFamily::Resolved(family) => family,
+                unresolved => {
+                    let (_, error) = unresolved.refusal().expect("unresolved family");
+                    let _ = writeln!(
+                        err,
+                        "{}",
+                        legacy(Line::Error, "gsa: ", format!("{}: {error}", node.id))
+                    );
+                    return Err(refuse_before_dispatch(
+                        inv,
+                        &selection,
+                        &budget,
+                        &state_dir,
+                        out,
+                        err,
+                        RefusalClass::PreflightRefused,
+                    ));
+                }
+            };
+            if !families.contains(&family) {
+                families.push(family);
+            }
+        }
+        if let Some(tool) = gsa_build::prereq::missing(&families) {
+            let _ = writeln!(
+                err,
+                "{}",
+                legacy(
+                    Line::Error,
+                    "gsa: ",
+                    format!(
+                        "this host cannot start a build: `{}` is not on PATH — {} — install it (pacman -S {}){}",
+                        tool.program,
+                        tool.why,
+                        tool.package,
+                        prepare::secure_path_hint(&format!("`{}`", tool.program))
+                    )
+                )
+            );
+            return Err(refuse_before_dispatch(
+                inv,
+                &selection,
+                &budget,
+                &state_dir,
+                out,
+                err,
+                RefusalClass::HostPrerequisiteMissing,
+            ));
+        }
+    }
+    for node in &mut nodes {
+        let id = node.id.as_str();
+        if external.recipes.contains_key(id) {
+            node.dependencies = DependencyMode::PlannedWithChecks;
+        } else if external.source_lane(id) {
+            node.dependencies = if profiles.checks(id) == Some(true) {
+                DependencyMode::PlannedWithChecks
+            } else {
+                DependencyMode::Planned
+            };
+        }
+    }
+    let batches = build_batches(graph, &selection);
+
+    let _ = writeln!(out, "{}", render::parallelism_line(&budget));
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(error) => {
+            let _ = writeln!(
+                err,
+                "{}",
+                legacy(
+                    Line::Error,
+                    "gsa: ",
+                    format!("cannot locate the engine binary for lane children: {error}")
+                )
+            );
+            return Err(refuse_before_dispatch(
+                inv,
+                &selection,
+                &budget,
+                &state_dir,
+                out,
+                err,
+                RefusalClass::StartupRefused,
+            ));
+        }
+    };
+    let ids: Vec<RecipeId> = selection.listed.iter().map(|(_, id)| id.clone()).collect();
+    // Whether this run installs (the install-time QA report surface rides
+    // install runs only — contract §E.4, install-qa-check.d timing).
+    let is_install_run = install.is_some();
+    // The post-build install hook (install-before-dependents, rule 11):
+    // called per package on the supervisor's event loop, before its result
+    // reaches the machine. `later_installs` is `later_after`'s order-truth
+    // tail (rule 25(d) in-run repair coverage).
+    let retained_install_archives = saved
+        .as_ref()
+        .map(|saved| saved.reusable.clone())
+        .unwrap_or_default();
+    let install_hook: Option<Box<supervisor::InstallHook>> = install.map(|mode| {
+        let run_id = run_id.clone();
+        let state_dir = state_dir.clone();
+        let conf = inv.config.as_ref().map(PathBuf::from);
+        let pacman_args = inv.pacman_args.clone().unwrap_or_default();
+        let register_ignorepkg = !inv.no_register_ignorepkg;
+        let origins = external.origins();
+        let external_upgrades = saved.as_ref().map_or_else(
+            || {
+                origins
+                    .keys()
+                    .filter(|id| updates.contains_recipe(id))
+                    .cloned()
+                    .collect()
+            },
+            |saved| saved.force_installs.clone(),
+        );
+        let outputs = external.outputs.clone();
+        // Reinstall an explicitly switched same-version source variant.
+        let profile_installs: BTreeSet<String> = selected_profiles
+            .keys()
+            .chain(inv.recipe_profiles.keys())
+            .cloned()
+            .collect();
+        let order = build_order_ids(graph, &ids);
+        // Settled-lane ledger for `later_after_settled`: the hook fires
+        // per settled lane, so this is the run's landed set.
+        let mut settled: Vec<String> = saved
+            .as_ref()
+            .map(|saved| saved.installed_from.keys().cloned().collect())
+            .unwrap_or_default();
+        // The canonical repair-marker key map (rule 25(d), §E.3 gap-G1):
+        // the run order names recipe ids, link truth names pkgnames —
+        // this map is the ONE boundary that lets the ABI gate compare
+        // them and stage markers the consume side can read back.
+        let recipe_of_name = crate::install::workspace_recipe_of_name(db);
+        // An excluded split is neither a future ABI repair nor a
+        // workspace pinner exemption, even if named like its base.
+        let workspace_names: Vec<String> = crate::install::workspace_output_names(db)
+            .into_iter()
+            .filter(|name| {
+                let id = recipe_of_name.get(name).unwrap_or(name);
+                outputs
+                    .get(id)
+                    .is_none_or(|selected| selected.contains(name))
+            })
+            .collect();
+        let live_install = crate::output::is_human() && std::io::stdout().is_terminal();
+        Box::new(
+            move |pkg: &str,
+                  recipe_dir: &std::path::Path,
+                  forced: bool,
+                  handoff: &mut dyn FnMut()| {
+                // Rule 25(d) coverage reads the ORDER, minus what has
+                // already settled (see `later_after_settled`).
+                let later = later_after_settled(&order, pkg, &settled);
+                settled.push(pkg.to_string());
+                // A remediation force build installs in force mode (fish
+                // `lane_force_install=1`): never the same-version skip.
+                let mode = if forced
+                    || external_upgrades.contains(pkg)
+                    || profile_installs.contains(pkg)
+                {
+                    DecideMode::Force
+                } else {
+                    mode
+                };
+                let run = InstallRun {
+                    origin: origins.get(pkg).cloned(),
+                    outputs: outputs.get(pkg).cloned(),
+                    run_id: run_id.clone(),
+                    recipe_id: pkg.to_string(),
+                    mode,
+                    state_dir: state_dir.clone(),
+                    conf: conf.clone(),
+                    pacman_args: pacman_args.clone(),
+                    register_ignorepkg,
+                    later_installs: later,
+                    recipe_of_name: recipe_of_name.clone(),
+                    workspace_names: workspace_names.clone(),
+                    // `--with` members ride EVERY install step's plan:
+                    // only the step whose provider drifts adopts them
+                    // (`Plan::with_used`), so the other steps transact
+                    // exactly their own archive.
+                    with: with_archives.clone(),
+                };
+                if let Some(expected) = retained_install_archives.get(pkg)
+                    && recovery::archive_set(recipe_dir, true).as_ref() != Ok(expected)
+                {
+                    return crate::install::install_step_from_result(Err(format!(
+                        "{pkg}: saved archives changed before installation; start a fresh plan"
+                    )));
+                }
+                let terminal = live_install.then_some(handoff);
+                let result = if recoverable {
+                    gsa_install::install_built_package_with_recovery(recipe_dir, &run, terminal)
+                } else {
+                    gsa_install::install_built_package_with_terminal(recipe_dir, &run, terminal)
+                };
+                crate::install::install_step_from_result(result)
+            },
+        ) as Box<supervisor::InstallHook>
+    });
+    // ── the post-build registration hook (contract §J.4) ────────────────
+    // Every successful build records its instance in the hash-bound binpkg
+    // index and enforces the topology-derived retention budget (N=2 hubs /
+    // N=1 elsewhere); the in-flight lane ids the supervisor passes are the
+    // guard — pruning never deletes an archive the run is using. The same
+    // hook carries the post-BUILD half of "skip and resume"
+    // (docs/design/build-guide.md): the VCS freshness baselines and the GCC
+    // identity marker — never for a `--skip` claim (`built = false`), whose
+    // existing manifest is the claim's evidence and must not be re-blessed.
+    let retention = gsa_state::Retention::from_graph(graph);
+    // The declared `abi-rev=` override per recipe id (§J.4): the registration
+    // hook passes it to the one shared token derivation — never re-derives.
+    let abi_revs: std::collections::BTreeMap<String, Option<u64>> = graph
+        .records()
+        .iter()
+        .map(|record| {
+            (
+                record.id.as_str().to_string(),
+                gsa_abi::abi_rev_of(&record.tags),
+            )
+        })
+        .collect();
+    // The declared `toolchain=` per recipe id (§B.11): the marker hook folds
+    // it into the build identity, and the run override still beats it.
+    let toolchains: std::collections::BTreeMap<String, Option<gsa_model::toolchain::Toolchain>> =
+        graph
+            .records()
+            .iter()
+            .map(|record| (record.id.as_str().to_string(), record.toolchain()))
+            .collect();
+    let register_hook: Box<
+        dyn FnMut(&str, &std::path::Path, &std::collections::BTreeSet<String>, bool) -> Vec<String>
+            + Send,
+    > = {
+        let state_dir = state_dir.clone();
+        Box::new(move |pkg, recipe_dir, in_flight, built| {
+            let mut notes = Vec::new();
+            let mut gate = Vec::new();
+            // A finished build registers the outputs it just wrote — the
+            // newest-mtime rank (Rank::Mtime), never the version-ranked
+            // winner: a stale higher-version archive lying in the scan set
+            // must not become this build's row (the retention sweep would
+            // then protect the stale file and delete the fresh one). A
+            // claim (`built == false`) registers what was claimed, which is
+            // exactly the version-ranked discovery winner.
+            let found = if built {
+                gsa_install::discover_recipe_ranked(recipe_dir, gsa_install::Rank::Mtime)
+            } else {
+                gsa_install::discover_recipe(recipe_dir)
+            };
+            let archives = match found {
+                Ok(found) => found
+                    .candidates
+                    .into_iter()
+                    .map(|c| c.archive)
+                    .collect::<Vec<_>>(),
+                Err(error) => {
+                    notes.push(format!(
+                        "binpkg index: registration failed for {pkg}: cannot discover built archives in {} ({error})",
+                        recipe_dir.display()
+                    ));
+                    return notes;
+                }
+            };
+            let outcome = gsa_state::StateRoot::open(&state_dir).and_then(|state| {
+                let abi_rev = abi_revs.get(pkg).copied().flatten();
+                gsa_state::register_instance(
+                    &state, pkg, &archives, &retention, in_flight, abi_rev, &mut gate,
+                )
+            });
+            for line in String::from_utf8_lossy(&gate).lines() {
+                notes.push(line.strip_prefix("note: ").unwrap_or(line).to_string());
+            }
+            match outcome {
+                Ok(done) => notes.extend(done.notes),
+                Err(error) => notes.push(format!(
+                    "binpkg index: registration failed for {pkg}: {error}"
+                )),
+            }
+            if built {
+                // VCS freshness baselines first, then the toolchain marker —
+                // the marker ONLY after the baselines recorded (the module's
+                // caller contract: a failed attempt must drift again).
+                match gsa_recipe::sync::pkgbuild_array_checked(recipe_dir, "source") {
+                    Ok(entries) => {
+                        let mut baselines_ok = true;
+                        for archive in &archives {
+                            match gsa_recipe::freshness::record_vcs_archive_revisions(
+                                recipe_dir, archive, &entries,
+                            ) {
+                                Ok(_) => {}
+                                Err(error) => {
+                                    baselines_ok = false;
+                                    notes.push(format!("vcs baseline: {pkg}: {error}"));
+                                }
+                            }
+                        }
+                        if baselines_ok {
+                            let declared = toolchains.get(pkg).copied().flatten();
+                            match prepare::resolve_toolchain(pkg, declared, recipe_dir) {
+                                CompilerFamily::Resolved(selected) => {
+                                    match toolchain::build_identity(selected) {
+                                    Ok(identity) => {
+                                        let policy = match gsa_model::custom_build::read_policy(recipe_dir) {
+                                            Ok(policy) => policy,
+                                            Err(error) => {
+                                                notes.push(format!("toolchain marker: {pkg}: {error}"));
+                                                return notes;
+                                            }
+                                        };
+                                        let marker = gsa_model::custom_build::marker_id(pkg, policy.as_ref());
+                                        if let Err(error) = gsa_recipe::toolchain::write_marker(
+                                            &state_dir, &marker, &identity,
+                                        ) {
+                                            notes.push(format!("toolchain marker: {pkg}: {error}"));
+                                        }
+                                    }
+                                    Err(error) => notes.push(format!(
+                                        "toolchain marker: {pkg}: cannot determine the {selected} build identity ({error})"
+                                    )),
+                                    }
+                                }
+                                unresolved => {
+                                    let (_, error) = unresolved.refusal().expect("unresolved family");
+                                    notes.push(format!("toolchain marker: {pkg}: {error}"));
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => notes.push(format!(
+                        "vcs baseline: {pkg}: cannot evaluate the PKGBUILD source array ({error})"
+                    )),
+                }
+            }
+            notes
+        })
+    };
+    // ── fetch-ahead setup (owner decisions 1/3/5): the lookahead window's
+    // per-node candidacy comes from gsa-recipe's source classification (never
+    // grep), and the advisory log is `$STATE_DIR/prefetch.log`, run-scoped
+    // and truncated at run start like the run's other state.
+    let prefetch_log = state_dir.join("prefetch.log");
+    let prefetch = prefetch_ahead.map(|ahead| {
+        let candidacy = nodes
+            .iter()
+            .map(|node| {
+                db.get(node.id.as_str())
+                    .map(|meta| classify_candidacy(&meta))
+                    .unwrap_or(FetchCandidacy::NoFetchable)
+            })
+            .collect();
+        let _ = std::fs::File::create(&prefetch_log).inspect_err(|error| {
+            // Loud, never fatal: one advisory log going missing must never
+            // take the run with it — but it must never vanish silently.
+            let _ = writeln!(
+                err,
+                "{}",
+                output_line(
+                    Line::Warning,
+                    format!(
+                        "cannot truncate prefetch log {}: {error}",
+                        prefetch_log.display()
+                    )
+                )
+            );
+        });
+        PrefetchSetup {
+            ahead,
+            candidacy,
+            log_path: prefetch_log,
+        }
+    });
+    // The toolchain-remediation wiring (owner rule 2026-10-02): install runs
+    // only — the mid-run trigger is a real ABI mismatch and engages even
+    // under `--allow-broken-rustc` (that flag is a PREFLIGHT escape hatch,
+    // contract §B.8). The topology oracles come from the one graph view.
+    let staged_for_lane = |id: &str| {
+        latents.iter().any(|candidate| candidate == id)
+            || ids.iter().any(|candidate| candidate.as_str() == id)
+    };
+    let remediation = install.map(|_| supervisor::RemediationSetup {
+        scratch_base: probe_scratch(),
+        trigger_installs: triggers.map(str::to_owned).to_vec(),
+        broken_consumer: "rust-git".to_string(),
+        known: graph
+            .records()
+            .iter()
+            .filter(|record| staged_for_lane(record.id.as_str()))
+            .map(|record| record.id.as_str().to_string())
+            .collect(),
+        core_members: if core_members.iter().all(|id| staged_for_lane(id)) {
+            core_members.clone()
+        } else {
+            // A sparse run can only remediate within its locked bundle set.
+            // Do not advertise a partial core chain as a valid repair.
+            Vec::new()
+        },
+        toolchain_consumers: {
+            let mut map = std::collections::HashMap::new();
+            for trigger in triggers {
+                if let Some(idx) = graph.index_of(trigger) {
+                    map.insert(
+                        trigger.to_string(),
+                        graph
+                            .consumer_closure(&[idx])
+                            .into_iter()
+                            .map(|i| graph.record(i).id.as_str().to_string())
+                            .collect::<Vec<_>>(),
+                    );
+                }
+            }
+            map
+        },
+    });
+    let record_root = root.clone();
+    let setup = RunSetup {
+        root,
+        state_dir: state_dir.clone(),
+        run_id: run_id.clone(),
+        exe,
+        budget,
+        policy: if inv.fail_fast {
+            Policy::FailFast
+        } else {
+            Policy::ConeStop
+        },
+        lane_flags: Vec::new(),
+        worker_lease,
+        nodes,
+        batches,
+        install: install_hook,
+        register: Some(register_hook),
+        prefetch,
+        remediation,
+    };
+
+    // ── the run: streaming dashboard lines as the machine settles ─────────
+    // The event view covers every node the machine carries (the selection
+    // plus any activated remediation latent).
+    let event_ids: Vec<RecipeId> = setup.nodes.iter().map(|node| node.id.clone()).collect();
+    // The live run view (ux): a TTY human run gets the progress box, a human
+    // pipe gets the 10 s STATUS hint, the machine stream passes through. The
+    // box counts the run's OWN packages — the un-activated remediation
+    // latents never inflate a `--leaf` run's total (2026-11-03; §H `order`
+    // semantics: a latent joins the run only when activated).
+    let latent_ids: Vec<RecipeId> = setup
+        .nodes
+        .iter()
+        .filter(|node| node.latent)
+        .map(|node| node.id.clone())
+        .collect();
+    let mut view = crate::dashboard::View::new(
+        crate::output::is_human(),
+        state_dir.clone(),
+        event_ids.clone(),
+        setup.budget.lanes as usize,
+        latent_ids,
+    );
+    let state = gsa_state::StateRoot::open_readonly(&state_dir);
+    if let Some(saved) = &saved {
+        gsa_state::RecoveryStore::create(&state, &run_id, saved, err)
+            .map_err(|error| Exit::refuse_note(error.to_string()))?;
+        if crate::output::is_human() {
+            let _ = writeln!(
+                out,
+                "{}",
+                output_line(Line::Note, format!("Saved run {run_id}"))
+            );
+        }
+    }
+    let mut on_event = |event: &supervisor::SupEvent| {
+        if matches!(event, supervisor::SupEvent::InstallTerminal) {
+            view.yield_terminal(out);
+        } else {
+            let line = render::render_event(event, &event_ids);
+            view.handle(event, &line, out);
+        }
+    };
+    let run_result = if let Some(saved) = &mut saved {
+        supervisor::run_with_recovery(
+            setup,
+            &mut on_event,
+            &mut |event| recovery::checkpoint(&state, &run_id, saved, event),
+            err,
+        )
+    } else {
+        supervisor::run(setup, &mut on_event, err)
+    };
+    // The box restores the cursor before any other surface (the run record)
+    // prints — on every exit path out of the run.
+    view.finish(out);
+    let outcome = match run_result {
+        Ok(outcome) => outcome,
+        Err(message) => {
+            let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", &message));
+            return Err(refuse_before_dispatch(
+                inv,
+                &selection,
+                &budget,
+                &state_dir,
+                out,
+                err,
+                RefusalClass::StartupRefused,
+            ));
+        }
+    };
+    // The dashboard is a PROJECTION of the run, never a fourth derivation of
+    // its state (§H one-record rule): its fold over the event stream must be
+    // the record's own rows and plan order. A divergence here is the class of
+    // defect that once rendered a `--leaf` one-package run as `1/332`
+    // (2026-11-03) — the box and the record disagreeing about the same run.
+    let drift = view.progress().drift(&outcome.rows, &outcome.order);
+    debug_assert!(
+        drift.is_none(),
+        "dashboard/record drift (the live view stopped being a projection of the run): {}",
+        drift.unwrap_or_default()
+    );
+    // Post-run orphan sweep (§K.3) — the current run's artifacts survive.
+    lock::sweep_orphans(&state_dir, &run_id, err);
+
+    // ── one run record, three renderings (§H) ────────────────────────────
+    let rows = outcome.rows;
+    let run_order = outcome.order;
+    let run_outcome =
+        RunOutcome::compute(&rows, inv.fail_fast, outcome.interrupted, outcome.refused);
+    let parked_by = parked_by(graph, &rows);
+    // The `prefetch-warnings` scalar (owner decision 5): the advisory count
+    // of this run's fetch-ahead. `None` when the run had no fetch-ahead
+    // participation (`--no-prefetch`) — never rows, never a format bump.
+    let prefetch_warnings =
+        prefetch_ahead.map(|_| u32::try_from(outcome.prefetch_warnings.len()).unwrap_or(u32::MAX));
+    // Plan rows (§H.2): the pre-dispatch pass's answers (`skip <reason>`
+    // for a claim, the family's build action otherwise), then the activated
+    // remediation latents appended in `order` — plan, outcome and `order`
+    // always key to the same subject list.
+    let mut plan = prepared.plan_rows(&ids, install.is_some());
+    for id in &run_order {
+        if !ids.contains(id) {
+            plan.push(PlanRow {
+                pkg: id.clone(),
+                action: if install.is_some() {
+                    PlanAction::BuildInstall
+                } else {
+                    PlanAction::Build
+                },
+                reason: "ok".to_string(),
+            });
+        }
+    }
+    let mut record = record::build_run_record(
+        inv,
+        &inv.targets,
+        &inv.ranges,
+        Some(&budget),
+        plan,
+        run_order,
+        rows,
+        &run_outcome,
+        prefetch_warnings,
+    );
+    record::pin_recipe_replay(&mut record, inv, catalog.as_ref(), &external);
+    // Which compiler built this, under which identity, and when (§H.2).
+    let (toolchain, toolchain_identity) =
+        record_toolchain(graph, |_| record_root.as_path(), &selection, true);
+    record.stamp = gsa_model::RecordStamp {
+        toolchain,
+        toolchain_identity,
+        started: Some(run_started),
+        ended: Some(gsa_model::epoch_now()),
+    };
+    // The install-time QA report surface (contract §E.4): report-severity
+    // findings over the run's subjects appended to the prose summary
+    // (prose-only — the §H.2 choice in `gsa-qa::report`). Install runs only
+    // (install-qa-check.d timing); the findings never touch the per-package
+    // install decisions, which the one decision seam made (rule 20).
+    let qa = if is_install_run {
+        let qa_targets: Vec<String> = ids.iter().map(|id| id.as_str().to_string()).collect();
+        let workspace = gsa_qa::input::selected_workspace(project, &record_root, |row| {
+            let id = row.id.as_str();
+            if qa_targets.iter().any(|target| target == id) {
+                // Use the staged metadata, including any version synchronization.
+                return Ok(None);
+            }
+            if let Some(recipe) = catalog
+                .as_ref()
+                .and_then(|catalog| catalog.source_metadata(id))
+            {
+                return Ok(Some(recipe.srcinfo.render()));
+            }
+            if let Some(text) = external.srcinfo(row) {
+                return Ok(Some(text.to_owned()));
+            }
+            if staged.is_some() && catalog.is_none() {
+                let path = project.root.join(&row.path).join(".SRCINFO");
+                return gsa_model::read::optional(&path)
+                    .map_err(|error| format!("{}: {error}", path.display()));
+            }
+            Ok(None)
+        });
+        Some(crate::qa::report_workspace(
+            &qa_targets,
+            workspace,
+            inv.config.as_deref().map(Path::new),
+        ))
+    } else {
+        None
+    };
+    let _ = write!(
+        out,
+        "{}",
+        render::render_run_prose(&record, &state_dir.join("logs"), &parked_by, qa.as_deref())
+    );
+    let _ = write!(
+        out,
+        "{}",
+        render::render_prefetch_notes(&outcome.prefetch_warnings)
+    );
+    for (prep, row) in prepared.packages.iter().zip(&record.outcomes) {
+        if row.status == RowStatus::Deferred {
+            if let Some(diagnosis) = &prep.diagnosis {
+                let _ = writeln!(
+                    err,
+                    "{}",
+                    legacy(Line::Warning, "gsa: ", render::render_diagnosis(diagnosis))
+                );
+            }
+        }
+    }
+    // The machine block AND the side-car run history: the §H.1 amendment
+    // stores the same structure, never a fourth derivation.
+    record::finish_run_record(out, &record, &state_dir, err);
+    if let Some(saved) = &mut saved {
+        recovery::finish(&state, &run_id, saved, run_outcome.rc == 0, err)?;
+    }
+    Ok(run_outcome.rc)
+}
+
+/// The rustc sanity probe scratch for THIS engine process: the module's
+/// per-user base ([`toolchain::resolve_probe_scratch`]) plus the pid. Two
+/// concurrent runs of the same user must never share the probe's
+/// output-named codegen temporaries — they collide on the same
+/// `*.rcgu.o` names and fail each other's links (the spurious "cannot open
+/// … rcgu.o" / undefined-symbol failures this prefix removes).
+fn probe_scratch() -> std::path::PathBuf {
+    let base = toolchain::resolve_probe_scratch();
+    std::path::PathBuf::from(format!("{}_{}", base.display(), std::process::id()))
+}
+
+/// The record's compiler truth (§H.2 amendment): the family the WHOLE
+/// selection resolved to — `mixed` when recipes disagree — and that family's
+/// build identity when it is uniform. An empty selection or any unresolved recipe
+/// leaves the compiler family unset. The identity probe runs once per record, never per row.
+fn record_toolchain<'a>(
+    graph: &Graph<'_>,
+    root_for: impl Fn(&RecipeId) -> &'a Path,
+    selection: &Selection,
+    probe: bool,
+) -> (Option<String>, Option<String>) {
+    let mut families = std::collections::BTreeSet::new();
+    for (_, id) in &selection.listed {
+        let Some(idx) = graph.index_of(id.as_str()) else {
+            return (None, None);
+        };
+        let record = graph.record(idx);
+        let root = root_for(id);
+        let family = if root.as_os_str().is_empty() {
+            // Catalog plans have published metadata, with no staged PKGBUILD.
+            gsa_model::toolchain::override_value().or_else(|| record.toolchain())
+        } else {
+            let dir = root.join(&record.path);
+            match prepare::resolve_toolchain(id.as_str(), record.toolchain(), &dir) {
+                CompilerFamily::Resolved(family) => Some(family),
+                CompilerFamily::Ambiguous(_) | CompilerFamily::Unreadable(_) => None,
+            }
+        };
+        let Some(family) = family else {
+            return (None, None);
+        };
+        families.insert(family);
+    }
+    match families.len() {
+        0 => (None, None),
+        1 => {
+            let family = *families.iter().next().expect("one family");
+            // A PLAN names the family and probes nothing (contract §H.2): the
+            // identity is `-`, so running `gcc --version` and `bash -n` over
+            // every site body would be a subprocess spent on a value the
+            // record then discards (external review, 2026-11-12).
+            let identity = probe
+                .then(|| gsa_recipe::toolchain::build_identity(family).ok())
+                .flatten();
+            (Some(family.as_str().to_string()), identity)
+        }
+        _ => (Some("mixed".to_string()), None),
+    }
+}
+
+/// The run's compiler family pinned once per process (§B.11): parse the
+/// global `--toolchain`, name both alternatives on a typo, and make the value
+/// visible to every consumer (`record_toolchain`, the lane channel). The build
+/// path and its dry-run plan share this ONE seam, so a plan can never name a
+/// compiler the run would refuse — or accept a spelling the run rejects.
+pub(crate) fn pin_toolchain(inv: &Invocation) -> Result<(), Exit> {
+    if let Some(value) = &inv.toolchain {
+        let toolchain = gsa_model::toolchain::Toolchain::parse(value)
+            .map_err(|message| Exit::Usage(format!("--toolchain: {message}")))?;
+        gsa_model::toolchain::set_override(toolchain);
+    }
+    Ok(())
+}
+
+/// The `-n` plan rendering (contract §B `--dry-run`) shared by `gsa -S
+/// --dry-run` and `gsa -Su --dry-run`: the pre-dispatch ABI wave check, the
+/// plan prose and the `format: 2` plan record — no mutation, no dispatch.
+pub(crate) fn plan_only(
+    ctx: &select::Ctx,
+    inv: &Invocation,
+    project: &ProjectConfig,
+    root: &std::path::Path,
+    external: &mut crate::external::ExternalPlan,
+    profiles: &Profiles,
+    catalog: Option<&crate::catalog::Catalog>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<i32, Exit> {
+    // The plan names the compiler the RUN would use: pin the same override
+    // (and refuse the same typo, rc 2) before `record_toolchain` reads it —
+    // otherwise `--dry-run --toolchain clang` records `toolchain: gcc` while
+    // its own `command:` line says `--toolchain clang`.
+    pin_toolchain(inv)?;
+    if inv.targets.is_empty() {
+        return Err(Exit::Usage(
+            "selection is mandatory: a build never starts without a selection".to_string(),
+        ));
+    }
+    // Same write-back as the real run: a plan answers the build-dir question
+    // so its continuation restates the chosen root (§J.2/§H.2).
+    let mut owned = inv.clone();
+    let inv = &mut owned;
+    preflight_budget_syntax(inv)?;
+    let planning::Planning {
+        selection,
+        expansion_basis,
+        result,
+        installed,
+        ..
+    } = planning::assess(ctx, None, inv, external, planning::Mode::Plan, out, err)?;
+    let selected_profiles = if result.is_ok() {
+        profiles
+            .select(inv, &selection, err)
+            .map_err(Exit::refuse_note)?
+    } else {
+        Default::default()
+    };
+    let profile_stage = if selected_profiles.is_empty() {
+        None
+    } else {
+        Some(
+            crate::catalog::stage_with_profiles(
+                catalog,
+                selected_profiles.keys().cloned(),
+                &project.topology,
+                external,
+                catalog.is_none().then_some(root),
+                crate::prompt::interactive(inv.machine_requested()),
+                err,
+                &selected_profiles,
+            )
+            .map_err(Exit::refuse_note)?,
+        )
+    };
+    if result.is_ok() {
+        external.describe(&selection, err);
+        let advisory_ids: Vec<RecipeId> =
+            selection.listed.iter().map(|(_, id)| id.clone()).collect();
+        soname_advisory(
+            root,
+            ctx,
+            inv,
+            installed.as_ref().map(|db| db.descriptors()),
+            &advisory_ids,
+            err,
+        );
+    }
+    // The plan validates the SAME argv the run does: a bad `--lanes`,
+    // `--jobs`, `--intensity` or env twin is a usage error here too (the
+    // plan used to accept it and then the real run refused it), and the
+    // record's `intensity` scalar is the value the run would actually use.
+    let (budget, warnings) =
+        resolve_budget(inv, project, selection.listed.len()).map_err(Exit::Usage)?;
+    for warning in &warnings {
+        let _ = writeln!(err, "{warning}");
+    }
+    // The note counts the rows the selection CARRIES: the §C.4 prompt filters
+    // it before the ordinary pipeline runs and a §C.3 range slices the
+    // expanded listing, so neither drop is consumer expansion and both leave
+    // the denominator as the surviving row count.
+    let expansion_added = selection.expansion_added;
+    let _ = write!(
+        out,
+        "{}",
+        render::render_plan_prose(
+            &selection.listed,
+            expansion_added,
+            expansion_basis,
+            inv.leaf,
+            true
+        )
+    );
+    // §H.2: the record's `rc` scalar is the run's exit code — a refusing
+    // plan reports its refusal, never a success.
+    let rc = if result.is_err() {
+        crate::RC_REFUSED
+    } else {
+        crate::RC_OK
+    };
+    let mut rec =
+        record::build_plan_record(inv, &selection, &inv.targets, &inv.ranges, &budget, rc);
+    // A plan names the family it would use; it probes no compiler, so the
+    // identity is `-` — the plan did not build.
+    let root_for = |id: &RecipeId| {
+        if selected_profiles.contains_key(id.as_str()) {
+            profile_stage.as_ref().expect("profiles staged").path()
+        } else {
+            root
+        }
+    };
+    let (toolchain, _) = record_toolchain(ctx.graph, root_for, &selection, false);
+    rec.stamp = gsa_model::RecordStamp {
+        toolchain,
+        toolchain_identity: None,
+        // A plan answers WHEN the run began (the dispatch instant every
+        // other record now stamps), not when the plan finished rendering.
+        started: Some(record::run_started()),
+        ended: Some(gsa_model::epoch_now()),
+    };
+    record::render_live_record(out, &rec);
+    Ok(rc)
+}
+
+/// Select owned outputs against sync databases and upstream snapshots.
+pub fn run_update(inv: &Invocation, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    exit::render(run_update_inner(inv, out, err), err)
+}
+
+pub(crate) fn load_installed_db_for_update(conf: Option<&Path>) -> Result<LocalDb, Exit> {
+    let db_root = pacman_db_root_for(conf).map_err(|message| {
+        Exit::Refuse(Refusal::noted(
+            RefusalClass::StartupRefused,
+            vec![format!("gsa: {message}")],
+        ))
+    })?;
+    LocalDb::load_descriptors(&db_root).map_err(|message| {
+        Exit::Refuse(Refusal::noted(
+            RefusalClass::StartupRefused,
+            vec![format!("gsa: {message}")],
+        ))
+    })
+}
+
+fn run_update_inner(
+    inv: &Invocation,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<i32, Exit> {
+    let url = if inv.standalone_root.is_none() {
+        crate::catalog::manifest_url().map_err(Exit::Usage)?
+    } else {
+        None
+    };
+    preflight_budget_syntax(inv)?;
+    let _ = resolve_prefetch(inv).map_err(Exit::Usage)?;
+    let _ = prepare::pass_config(inv).map_err(Exit::Usage)?;
+    if let Some(exit) = crate::privilege_gate(
+        &inv.spelling(),
+        crate::invocation_privilege(inv, &crate::Command::Update),
+        err,
+    ) {
+        return Err(exit);
+    }
+    let Some(url) = url else {
+        let root = crate::resolve_workspace(inv)?;
+        let project =
+            gsa_topo::load_project(&root).map_err(|error| Exit::Usage(error.to_string()))?;
+        return run_owned_update(inv, &root, None, project, out, err);
+    };
+    let catalog = crate::catalog::load_for_build(&url).map_err(Exit::Usage)?;
+    let root = Path::new("");
+    let project = catalog.project(root).map_err(Exit::Usage)?;
+    run_owned_update(inv, root, Some(catalog), project, out, err)
+}
+
+fn run_owned_update(
+    inv: &Invocation,
+    root: &Path,
+    catalog: Option<crate::catalog::Catalog>,
+    mut project: gsa_topo::ProjectConfig,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<i32, Exit> {
+    let graph =
+        Graph::build(&project.topology.records).map_err(|error| Exit::Usage(error.to_string()))?;
+    let db = crate::external::ExternalPlan::default()
+        .recipe_db(root, &graph, catalog.as_ref())
+        .map_err(Exit::Usage)?;
+    let mut profiles = Profiles::load(inv, graph.records()).map_err(Exit::Usage)?;
+    let db = profiles.overlay_db(db);
+    let ctx = Ctx {
+        project: &project,
+        graph: &graph,
+        db: &db,
+        user_sets: select::load_user_sets(inv).map_err(select::user_sets_exit)?,
+    };
+    let conf = inv.config.as_deref().map(Path::new);
+    let state = gsa_state::resolve_state_root(inv.state_dir.as_deref()).map_err(Exit::Usage)?;
+    let pacman_root = pacman_db_root_for(conf).map_err(Exit::Usage)?;
+    let match_external = |owner: &gsa_install::managed::CurrentOwner, target: &str| {
+        owner
+            .origin
+            .as_ref()
+            .is_some_and(|origin| target == owner.name || target == origin.base)
+    };
+    let mut curated = inv.clone();
+    let mut external_targets = Vec::new();
+    let mut preflight_owners = None;
+    let load_owners = || {
+        gsa_install::managed::current(&state, &pacman_root).map_err(|message| {
+            Exit::Refuse(Refusal::noted(
+                RefusalClass::StartupRefused,
+                vec![format!("gsa: {message}")],
+            ))
+        })
+    };
+    if inv
+        .targets
+        .iter()
+        .any(|target| select::resolve_ref(&ctx, target, 0).is_err())
+    {
+        let owners = load_owners()?;
+        for target in &inv.targets {
+            if select::resolve_ref(&ctx, target, 0).is_err()
+                && owners.iter().any(|owner| match_external(owner, target))
+            {
+                external_targets.push(target.as_str());
+            }
+        }
+        preflight_owners = Some(owners);
+        if !external_targets.is_empty() && !inv.ranges.is_empty() {
+            return Err(Exit::Usage(
+                "update ranges require a catalog selection; name external updates without ranges"
+                    .into(),
+            ));
+        }
+        curated
+            .targets
+            .retain(|target| !external_targets.contains(&target.as_str()));
+    }
+    let allowed = if curated.targets.is_empty()
+        && !external_targets.is_empty()
+        && curated.ranges.is_empty()
+    {
+        Default::default()
+    } else {
+        prepare::pass_selection(&ctx, &curated, None)
+            .map_err(Exit::Usage)?
+            .listed
+            .into_iter()
+            .map(|(_, id)| id.to_string())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let _ = resolve_budget(inv, &project, allowed.len() + external_targets.len())
+        .map_err(Exit::Usage)?;
+    if inv.sync_first && !inv.dry_run {
+        let code = crate::pacman_sync("-Syu", inv.config.as_deref(), err);
+        if code != 0 {
+            return Ok(code);
+        }
+    }
+    let owners = match preflight_owners {
+        Some(owners) if !inv.sync_first || inv.dry_run => owners,
+        _ => load_owners()?,
+    };
+    let whole_set = inv.targets.is_empty() && inv.ranges.is_empty();
+    let allowed = allowed.iter().map(String::as_str).collect();
+    let (external_owners, curated_owners): (Vec<_>, Vec<_>) =
+        owners.into_iter().partition(|owner| owner.origin.is_some());
+    let scoped_external = external_owners
+        .into_iter()
+        .filter(|owner| {
+            whole_set
+                || external_targets
+                    .iter()
+                    .any(|target| match_external(owner, target))
+        })
+        .collect::<Vec<_>>();
+    let updates = crate::external::Updates::discover(&scoped_external, conf, &pacman_root, err)
+        .map_err(Exit::Usage)?;
+    let mut targets = match &catalog {
+        Some(catalog) => catalog.rebuild_targets(
+            curated_owners,
+            &allowed,
+            &project.topology,
+            conf,
+            inv.dry_run,
+            err,
+        ),
+        None => crate::catalog::local_rebuild_targets(
+            &ctx,
+            curated_owners,
+            &allowed,
+            conf,
+            inv.dry_run,
+            err,
+        )
+        .map_err(Exit::Usage)?,
+    };
+    targets.extend(updates.targets().cloned());
+    if targets.is_empty() {
+        let _ = writeln!(out, "No GSA-owned recipes need rebuilding.");
+        return Ok(0);
+    }
+    let mut build = inv.clone();
+    // Once the scope is accepted this is a normal -S run. Its continuation
+    // therefore resumes the build without repeating the stock transaction.
+    build.action = None;
+    build.sync_first = false;
+    build.targets = targets;
+    build.ranges.clear();
+    if inv.dry_run {
+        let user_sets = ctx.user_sets;
+        let mut external = crate::external::plan_context(
+            &Ctx {
+                project: &project,
+                graph: &graph,
+                db: &db,
+                user_sets: user_sets.clone(),
+            },
+            &mut build,
+            catalog.as_ref(),
+            &updates,
+            false,
+            err,
+        )
+        .map_err(|error| error.0)?;
+        let base_count = graph.records().len();
+        external.topology(&mut project).map_err(Exit::Usage)?;
+        let graph = Graph::build(&project.topology.records)
+            .map_err(|error| Exit::Usage(error.to_string()))?;
+        let db = external
+            .overlay_db(&db, &graph, base_count)
+            .map_err(Exit::Usage)?;
+        let ctx = Ctx {
+            project: &project,
+            graph: &graph,
+            db: &db,
+            user_sets,
+        };
+        return plan_only(
+            &ctx,
+            &build,
+            &project,
+            root,
+            &mut external,
+            &profiles,
+            catalog.as_ref(),
+            out,
+            err,
+        );
+    }
+    if crate::prompt::interactive(inv.machine_requested())
+        && !crate::prompt::confirm(
+            err,
+            &mut std::io::stdin().lock(),
+            "Build and install the listed recipes?",
+        )
+        .map_err(|error| Exit::Usage(error.to_string()))?
+    {
+        return Ok(0);
+    }
+    let mode = if inv.modifiers.contains(&'f') {
+        DecideMode::Force
+    } else {
+        DecideMode::Checked
+    };
+    run_build_with(&build, out, err, Some(mode), catalog, &updates, None)
+}
+
+/// Fetch-ahead configuration (owner decision 1): prefetch is DEFAULT-ON
+/// with `--no-prefetch` opt-out and `--prefetch-ahead N` (default 8). The
+/// two flags conflict; a bad N is a usage error naming the flag. `None` is
+/// `--no-prefetch`.
+fn resolve_prefetch(inv: &Invocation) -> Result<Option<usize>, String> {
+    if inv.no_prefetch && inv.prefetch_ahead.is_some() {
+        return Err("cannot combine --no-prefetch with --prefetch-ahead".to_string());
+    }
+    if inv.no_prefetch {
+        return Ok(None);
+    }
+    match &inv.prefetch_ahead {
+        Some(raw) => {
+            let ahead: usize = raw
+                .parse()
+                .map_err(|_| format!("--prefetch-ahead: '{raw}' must be a positive integer"))?;
+            if ahead == 0 {
+                return Err(format!(
+                    "--prefetch-ahead: '{raw}' must be a positive integer"
+                ));
+            }
+            Ok(Some(ahead))
+        }
+        None => Ok(Some(gsa_fetch::window::DEFAULT_PREFETCH_AHEAD)),
+    }
+}
+
+/// Resolve the host-derived budget (contract §B.8 / docs/design/portability.md):
+/// `--lanes`/`--jobs`/`--intensity` beat their env twins, which beat
+/// `config/build-defaults.conf`. The second value is the warning an explicit
+/// job count owes when it exceeded the host's automatic ceiling and
+/// [`Budget::resolve`] clamped it — the caller prints it once, next to the
+/// `parallelism:` line it qualifies.
+fn resolve_budget(
+    inv: &Invocation,
+    project: &ProjectConfig,
+    package_count: usize,
+) -> Result<(Budget, Vec<String>), String> {
+    let intensity = argv_or_env_intensity(inv)?.unwrap_or(&project.defaults.intensity);
+    let (lanes, lanes_source) =
+        override_value(inv.lanes.as_deref(), "GSA_LANES", &project.defaults.lanes)?;
+    let (jobs, jobs_source) =
+        override_value(inv.jobs.as_deref(), "GSA_JOBS", &project.defaults.jobs)?;
+    let baseline = |raw: &str, name: &str| -> Result<f64, String> {
+        raw.trim().parse::<f64>().map_err(|_| {
+            format!("config/build-defaults.conf: {name} must be a number (got '{raw}')")
+        })
+    };
+    let baselines = Baselines {
+        memory_per_job_gib: baseline(&project.defaults.memory_per_job_gib, "memory_per_job_gib")?,
+        core_memory_per_job_gib: baseline(
+            &project.defaults.core_memory_per_job_gib,
+            "core_memory_per_job_gib",
+        )?,
+        reserved_memory_gib: baseline(
+            &project.defaults.reserved_memory_gib,
+            "reserved_memory_gib",
+        )?,
+    };
+    let facts = budget::host_facts()?;
+    let budget = Budget::resolve(intensity, lanes, jobs, baselines, facts, package_count)?;
+    let mut warnings = Vec::new();
+    // `--lanes` is bounded by the selection (one lane per package, and the
+    // auto budget also bounds it by CPU/memory/profile). An EXPLICIT request
+    // above the package count is still clamped, but the caller announces it —
+    // a silent rewrite made `gsa -S one-pkg --lanes 8` look like it ran eight.
+    if let Override::Value(requested) = lanes {
+        if budget.lanes < requested {
+            warnings.push(format!(
+                "warning: {} {} exceeds the selection ({} package(s)); using {} (one lane per package, docs/design/portability.md)",
+                lanes_source,
+                requested,
+                package_count.max(1),
+                budget.lanes
+            ));
+        }
+    }
+    if let Override::Value(requested) = jobs {
+        if budget.normal_jobs < requested {
+            warnings.push(format!(
+                "warning: {} {} exceeds the host budget; using {} (jobs are capped by CPU threads and memory, docs/design/portability.md)",
+                jobs_source,
+                requested,
+                budget.normal_jobs
+            ));
+        }
+    }
+    Ok((budget, warnings))
+}
+
+/// One parallelism override: the flag, else its env twin, else the
+/// build-defaults value (contract §B.8: a flag beats its env twin). The rung
+/// comes back WITH the value — a clamp warning must name the spelling that
+/// answered, and re-deriving it from the environment would be a second ladder
+/// for one setting (rule 73).
+/// The argv/env half of the budget ladder, checkable with NO workspace:
+/// `--lanes 0` is a usage error on every host, and answering it after the
+/// workspace probe made a workspace-less host report the privilege refusal
+/// (rc 3) instead (round-2 audit, F-R2-C-01). The project-default rung needs
+/// the project and stays in [`resolve_budget`]. Both rungs come from
+/// [`argv_or_env_override`], so the flag/env spellings exist once (rule 73).
+fn preflight_budget_syntax(inv: &Invocation) -> Result<(), Exit> {
+    for (flag, raw, env_name) in [
+        ("--lanes", inv.lanes.as_deref(), "GSA_LANES"),
+        ("--jobs", inv.jobs.as_deref(), "GSA_JOBS"),
+    ] {
+        argv_or_env_override(flag, raw, env_name).map_err(Exit::Usage)?;
+    }
+    argv_or_env_intensity(inv).map_err(Exit::Usage)?;
+    Ok(())
+}
+
+/// Validate the workspace-independent rungs before probing project defaults.
+fn argv_or_env_intensity(inv: &Invocation) -> Result<Option<&'static str>, String> {
+    let (raw, source) = if let Some(raw) = &inv.intensity {
+        (raw.clone(), "--intensity")
+    } else if let Ok(raw) = std::env::var("GSA_INTENSITY") {
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        (raw, "GSA_INTENSITY")
+    } else {
+        return Ok(None);
+    };
+    budget::intensity_profile(&raw)
+        .map(|(name, _)| Some(name))
+        .map_err(|error| format!("{source}: {error}"))
+}
+
+/// The two rungs a host can answer with before any configuration is read:
+/// the flag, else its `GSA_*` env twin (contract §B.8: a flag beats its env
+/// twin). `Ok(None)` means neither answered, so the caller falls through to
+/// its own default rung. This is the ONE place the argv/env pair is spelled —
+/// the syntax preflight and the budget resolution both call it, so a renamed
+/// flag cannot drift between validation and use (rule 73).
+fn argv_or_env_override(
+    flag: &str,
+    raw: Option<&str>,
+    env_name: &str,
+) -> Result<Option<(Override, String)>, String> {
+    if let Some(raw) = raw {
+        let value = Override::parse(raw).map_err(|e| format!("{flag}: {e}"))?;
+        return Ok(Some((value, flag.to_string())));
+    }
+    if let Ok(raw) = std::env::var(env_name) {
+        if !raw.is_empty() {
+            let value = Override::parse(&raw).map_err(|e| format!("{env_name}: {e}"))?;
+            return Ok(Some((value, env_name.to_string())));
+        }
+    }
+    Ok(None)
+}
+
+fn override_value(
+    flag: Option<&str>,
+    env_name: &str,
+    conf: &str,
+) -> Result<(Override, String), String> {
+    let name = env_name.trim_start_matches("GSA_").to_ascii_lowercase();
+    if let Some(answer) = argv_or_env_override(&format!("--{name}"), flag, env_name)? {
+        return Ok(answer);
+    }
+    let value =
+        Override::parse(conf.trim()).map_err(|e| format!("config/build-defaults.conf: {e}"))?;
+    Ok((value, format!("config {name}")))
+}
+
+fn history_key(
+    id: &str,
+    record: &gsa_model::TopologyRecord,
+    root: &std::path::Path,
+    err: &mut dyn Write,
+) -> Option<gsa_sched::resources::Key> {
+    if !gsa_sched::resources::History::enabled() {
+        return None;
+    }
+    match prepare::resolve_toolchain(id, record.toolchain(), &root.join(&record.path)) {
+        CompilerFamily::Resolved(family) => {
+            Some(gsa_sched::resources::Key::new(id, family.as_str()))
+        }
+        CompilerFamily::Ambiguous(_) => None,
+        CompilerFamily::Unreadable(error) => {
+            let _ = writeln!(
+                err,
+                "{}",
+                legacy(Line::Error, "gsa: ", format!("build history: {error}"))
+            );
+            None
+        }
+    }
+}
+
+/// The scheduling nodes: the selection in canonical build order, with
+/// build-order edges resolved to selection-local indices (prerequisites
+/// outside the selection are assumed installed — §C.3), `core` /
+/// `build-tools` membership from the topology record only (§K.2). The
+/// remediation latents (owner rule 2026-10-02) append after the selection in
+/// force-queue order — a latent's edges resolve over selection+latent
+/// indices (chain-internal order), while a selection node's edges stay
+/// selection-local (a latent is never a normal prerequisite). `pre` carries
+/// the pre-dispatch settlements (§B.8) per recipe id.
+fn build_nodes(
+    root: &std::path::Path,
+    graph: &Graph<'_>,
+    selection: &Selection,
+    pre: &std::collections::BTreeMap<String, crate::prepare::NodePlan>,
+    latents: &[String],
+    err: &mut dyn Write,
+) -> Result<Vec<SupNode>, String> {
+    let mut node_of: HashMap<usize, usize> = HashMap::new();
+    for (node_idx, (_, id)) in selection.listed.iter().enumerate() {
+        node_of.insert(
+            graph.index_of(id.as_str()).expect("selection ids resolve"),
+            node_idx,
+        );
+    }
+    let mut latent_of: HashMap<usize, usize> = HashMap::new();
+    for (offset, id) in latents.iter().enumerate() {
+        if let Some(idx) = graph.index_of(id.as_str()) {
+            latent_of.insert(idx, selection.listed.len() + offset);
+        }
+    }
+    let mut nodes: Vec<SupNode> = Vec::new();
+    for (_, id) in &selection.listed {
+        let idx = graph.index_of(id.as_str()).expect("selection ids resolve");
+        let record = graph.record(idx);
+        let prereqs: Vec<usize> = graph
+            .prerequisites(idx)
+            .into_iter()
+            .filter_map(|p| node_of.get(&p).copied())
+            .collect();
+        let recipe_dir = root.join(&record.path);
+        let policy = gsa_model::custom_build::read_policy(&recipe_dir)?;
+        let jobs_limit = policy.as_ref().and_then(|policy| policy.jobs);
+        let history_key = if policy.is_none() {
+            history_key(id.as_str(), record, root, err)
+        } else {
+            None
+        };
+        nodes.push(SupNode {
+            dependencies: DependencyMode::Binary,
+            id: id.clone(),
+            recipe_dir,
+            jobs_limit,
+            history_key,
+            core: record.groups.contains(&Group::Core),
+            build_tools: record.groups.contains(&Group::BuildTools),
+            prereqs,
+            consumers: Vec::new(),
+            batch: None,
+            pre: pre.get(id.as_str()).and_then(pre_settle),
+            latent: false,
+        });
+    }
+    for id in latents {
+        let Some(idx) = graph.index_of(id.as_str()) else {
+            continue;
+        };
+        let record = graph.record(idx);
+        let prereqs: Vec<usize> = graph
+            .prerequisites(idx)
+            .into_iter()
+            .filter_map(|p| node_of.get(&p).or_else(|| latent_of.get(&p)).copied())
+            .collect();
+        nodes.push(SupNode {
+            dependencies: DependencyMode::Binary,
+            id: RecipeId::new(id).expect("latents come from the topology"),
+            recipe_dir: root.join(&record.path),
+            jobs_limit: None,
+            history_key: history_key(id.as_str(), record, root, err),
+            core: record.groups.contains(&Group::Core),
+            build_tools: record.groups.contains(&Group::BuildTools),
+            prereqs,
+            consumers: Vec::new(),
+            batch: None,
+            pre: None,
+            latent: true,
+        });
+    }
+    for node in 0..nodes.len() {
+        for prereq in nodes[node].prereqs.clone() {
+            nodes[prereq].consumers.push(node);
+        }
+    }
+    Ok(nodes)
+}
+
+/// The pre-dispatch settlement for one prepared node plan (§B.8): claims
+/// and deferrals settle without a lane; builds dispatch normally.
+fn pre_settle(plan: &crate::prepare::NodePlan) -> Option<PreSettle> {
+    match plan {
+        crate::prepare::NodePlan::Skip { reason, archives } => Some(PreSettle::Skip {
+            reason: reason.clone(),
+            archives: archives.clone(),
+        }),
+        crate::prepare::NodePlan::Defer { reason } => Some(PreSettle::Defer {
+            reason: reason.clone(),
+        }),
+        _ => None,
+    }
+}
+
+/// Anchor-derived coupled batches with at least two selected members
+/// (contract §I.1 open decision 1: a failed member parks its batch mates
+/// with reason `coupled-batch`). Each batch is ONE anchor's rebuild set
+/// (gsa-recipe docs/maintainer-guide.md "Updating coupled stacks"), so a failure parks
+/// only its own batch's mates — never mates of an unrelated stack (E2).
+fn build_batches(graph: &Graph<'_>, selection: &Selection) -> Vec<Vec<usize>> {
+    let mut node_of: HashMap<&str, usize> = HashMap::new();
+    for (node_idx, (_, id)) in selection.listed.iter().enumerate() {
+        node_of.insert(id.as_str(), node_idx);
+    }
+    let mut batches: Vec<Vec<usize>> = Vec::new();
+    for batch in graph.coupled_batches() {
+        let members: Vec<usize> = batch
+            .members
+            .iter()
+            .filter_map(|m| node_of.get(m.id.as_str()).copied())
+            .collect();
+        if members.len() >= 2 {
+            batches.push(members);
+        }
+    }
+    batches
+}
+
+/// Rule 25(d)'s "run order" is the canonical BUILD order the supervisor
+/// sequences installs in — not the plan listing, which `extend_selection`
+/// grows by appending wave additions AFTER the ids that consume them.
+fn build_order_ids(graph: &Graph<'_>, ids: &[RecipeId]) -> Vec<String> {
+    let mut order: Vec<String> = ids.iter().map(|id| id.as_str().to_string()).collect();
+    order.sort_by_key(|id| {
+        let idx = graph.index_of(id).expect("selection ids resolve");
+        graph.position(idx)
+    });
+    order
+}
+
+/// The in-run repair coverage set of one finished provider — the ids
+/// strictly after `provider` in canonical build order (the input of
+/// [`gsa_install::DecisionContext::later_installs`], rule 25(d) semantics
+/// live there). A provider missing from the order covers nothing: fail
+/// closed, never a dropped exposure.
+fn later_after(order: &[String], provider: &str) -> Vec<String> {
+    order
+        .iter()
+        .position(|subject| subject == provider)
+        .map(|at| order[at + 1..].to_vec())
+        .unwrap_or_default()
+}
+
+/// Rule 25(d) fail-closed refinement of [`later_after`]: an id the run has
+/// ALREADY settled built against the PREVIOUS provider generation and can
+/// never be repaired in-run, so a settled consumer is not coverage even when
+/// it sits after the provider in build order (the landed-consumer hole).
+/// Edge-ful consumers can never be settled at their provider's gate — their
+/// dispatch waits on that provider's `done-ok` — so this only narrows the
+/// edge-less subscriber class, which is exactly the class whose build order
+/// is advisory and whose early landing otherwise strands a live link.
+fn later_after_settled(order: &[String], provider: &str, settled: &[String]) -> Vec<String> {
+    later_after(order, provider)
+        .into_iter()
+        .filter(|id| !settled.iter().any(|s| s == id))
+        .collect()
+}
+
+/// The pre-dispatch ABI wave check's outcome (docs/plans/plan-native-pm.md §4.3).
+#[derive(Default)]
+pub(crate) struct WaveCheck {
+    /// Wave members outside the run's selection — appended to the plan.
+    pub additions: Vec<String>,
+    /// The under-coverage refusal class fired (§E.3): every `refuse
+    /// abi-consumer-uncovered …` row is already printed.
+    pub uncovered: bool,
+}
+
+/// One state-read failure of the pre-dispatch ABI wave input, carried as the
+/// refusal message. The gate is fail-closed (§G.1 rc 3): unreadable state
+/// means the consumer wave is UNKNOWN, never empty, and a run that examined
+/// nothing must not build a provider past its consumers.
+pub(crate) struct WaveStateError(pub String);
+
+/// The `-S`/`-B` pre-dispatch ABI wave check (docs/plans/plan-native-pm.md §4.3,
+/// contract §E.3) — shared by the build pipeline and the `-n` plan. A
+/// provider whose registered token already moved (its newest binpkg index
+/// row ≠ what at least one consumer recorded at install) drags its consumer
+/// wave into the plan. `abi-wave <provider> <member> <basis>` rows print for
+/// EVERY wave member (additive diagnostics, deliberately outside the
+/// `format: 2` block); wave members outside the selection come back as
+/// `additions`; a wave member the topology cannot build prints its `refuse
+/// abi-consumer-uncovered …` row and refuses the run. The wave itself is
+/// `gsa-abi`'s one computation (record mismatches ∪ content truth ∪
+/// coupled batches, fail-toward-whole-closure when records are missing) —
+/// this seam only feeds it the state truth and renders its answer.
+///
+/// `selection.leaf` (contract §B.8/§C.3) makes the wave DIAGNOSTIC only: the
+/// `abi-wave`/`abi-stale-record` rows still print, but no member joins the
+/// plan and no `refuse abi-consumer-uncovered` row gates a package the
+/// operator did not name. `gsa_abi::WavePlan::exact` is the one decision
+/// (`--leaf` is exact selection, the wave included).
+/// The wave gate's non-graph inputs: the run's state root, the configuration
+/// its DB root resolves from, the output→recipe map, and the installed world
+/// (§C.3/§E.3 amendments 2026-11-20) — the recipe-id view and the parsed DB
+/// a caller already read for the selection filter.
+pub(crate) struct WaveGate<'a> {
+    pub state_dir: &'a std::path::Path,
+    pub conf: Option<&'a std::path::Path>,
+    pub recipe_of_name: &'a std::collections::BTreeMap<String, String>,
+    pub world: Option<&'a crate::world::InstalledWorld>,
+    pub installed: Option<&'a gsa_install::localdb::LocalCensus>,
+}
+
+fn wave_directory_exists(path: &Path) -> Result<bool, WaveStateError> {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_dir() => Ok(true),
+        Ok(_) => Err(WaveStateError(format!(
+            "ABI wave check refused: {} is not a directory",
+            path.display()
+        ))),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && matches!(
+                    std::fs::symlink_metadata(path),
+                    Err(ref error) if error.kind() == std::io::ErrorKind::NotFound
+                ) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(WaveStateError(format!(
+            "ABI wave check refused: cannot read {} ({error})",
+            path.display()
+        ))),
+    }
+}
+
+pub(crate) fn wave_check(
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    graph: &Graph<'_>,
+    selection: &Selection,
+    gate: &WaveGate<'_>,
+) -> Result<WaveCheck, WaveStateError> {
+    let WaveGate {
+        state_dir,
+        conf,
+        recipe_of_name,
+        world,
+        installed,
+    } = *gate;
+    // Planning only reads existing state. Non-directories and dangling
+    // paths cannot establish a consumer wave, even without a store file.
+    if !wave_directory_exists(state_dir)? {
+        return Ok(WaveCheck::default());
+    }
+    wave_directory_exists(&state_dir.join("index"))?;
+    let subscriptions = gsa_abi::subscriptions_path(state_dir);
+    if let Some(parent) = subscriptions.parent() {
+        wave_directory_exists(parent)?;
+    }
+    let state = gsa_state::StateRoot::open_readonly(state_dir);
+    let index = match gsa_state::BinpkgIndex::load(&state) {
+        Ok(index) => index,
+        Err(error) => {
+            return Err(WaveStateError(format!(
+                "ABI wave check refused: cannot read the binpkg index ({error}) — the registered provider tokens are unknown"
+            )));
+        }
+    };
+    for corrupt in &index.corrupt {
+        let _ = writeln!(
+            err,
+            "{}",
+            output_line(
+                Line::Note,
+                format!(
+                    "binpkg index: {}:{}: {} {}",
+                    corrupt.store, corrupt.line, corrupt.name, corrupt.detail
+                )
+            )
+        );
+    }
+    let subs = match Subscriptions::load(&subscriptions) {
+        Ok(subs) => subs,
+        Err(error) => {
+            return Err(WaveStateError(format!(
+                "ABI wave check refused: cannot read the install-time subscription records ({error}) — the consumers' recorded tokens are unknown"
+            )));
+        }
+    };
+    for corrupt in &subs.corrupt {
+        let _ = writeln!(err, "{}", output_line(Line::Note, corrupt));
+    }
+
+    // A token move: a SELECTED recipe whose newest registered token differs
+    // from what at least one consumer recorded (`:=` semantics — the
+    // recorded token must track the provider's). No index row or no record
+    // is no observable move here; the planner's fail-toward fallback owns
+    // the record-less case. The installed-ELF view (the content-truth
+    // input) is read ONLY below, once a move exists — the common case
+    // costs no installed-DB parse.
+    let mut moves: Vec<TokenMove> = Vec::new();
+    let mut drift_inputs: Vec<Vec<(String, Vec<String>)>> = Vec::new();
+    for (_, id) in &selection.listed {
+        let rows = index.rows_for(id.as_str());
+        if rows.is_empty() {
+            continue;
+        }
+        let newest_instance = rows[0].instance;
+        // The provider's CURRENT token set: every output row of its newest
+        // instance. A split provider ships one token per output, and a
+        // record is current when ANY shipped output still carries it —
+        // comparing against one arbitrary output's row made every rebuild
+        // of a split recipe read as a token move (2026-11-03).
+        let current: std::collections::BTreeSet<String> = rows
+            .iter()
+            .filter(|r| r.instance == newest_instance)
+            .map(|r| r.abi_token.clone())
+            .collect();
+        // The one movement verdict (`gsa_abi::records_moved`): a `-`
+        // placeholder record is record-less ("No index row or no record is
+        // no observable move here") and a multi-output provider is current
+        // across its whole token set — never one arbitrary row alone.
+        let recorded = subs.for_provider(id.as_str());
+        if !gsa_abi::records_moved(&recorded, &current) {
+            continue;
+        }
+        // The content-truth input: one (pkgname, provides) pair per output
+        // of the newest instance — a move is a whole-build fact.
+        drift_inputs.push(
+            rows.iter()
+                .filter(|r| r.instance == newest_instance)
+                .map(|r| {
+                    let pkgname = r
+                        .pkgnames
+                        .first()
+                        .map(|name| name.as_str())
+                        .unwrap_or(r.pkgbase.as_str());
+                    (pkgname.to_string(), r.provides.clone())
+                })
+                .collect(),
+        );
+        moves.push(TokenMove {
+            provider: id.as_str().to_string(),
+            old: recorded
+                .iter()
+                .find(|s| s.has_token())
+                .map(|s| s.token.clone()),
+            current,
+            changed_provides: Vec::new(),
+        });
+    }
+    if moves.is_empty() {
+        return Ok(WaveCheck::default());
+    }
+
+    // The content-truth term's input: the installed-ELF view over the
+    // parsed local DB. An unreadable installed DB is UNKNOWN WORLD STATE,
+    // not "nothing installed": the record and topology terms still run, the
+    // content-truth term goes quiet (and loudly so), and `installed: None`
+    // tells the planner to fail closed — dead-record skips need a readable
+    // world (rule 25(c): never under-expand). The ROOT is the one the
+    // transaction will write (`--config`'s DBPath), and a named
+    // configuration whose root cannot be resolved is a refusal: it is a
+    // different machine, not unreadable world state (security-auditor F4).
+    // A caller that already parsed the DB (every non-`--leaf` work verb,
+    // for the §C.3 expansion filter) hands it over: one parse per run.
+    let (loaded, db_readable) = match installed {
+        Some(census) => (Some(census.full_db()), true),
+        None => {
+            let db_root = pacman_db_root_for(conf)
+                .map_err(|message| WaveStateError(format!("ABI wave check refused: {message}")))?;
+            match LocalDb::load(&db_root) {
+                Ok(db) => (Some(db), true),
+                Err(error) => {
+                    let _ = writeln!(
+                        err,
+                        "{}",
+                        legacy(
+                            Line::Warning,
+                            "note: ",
+                            format!(
+                                "ABI wave check: installed view unavailable ({error}) — content-truth term disabled"
+                            )
+                        )
+                    );
+                    (None, false)
+                }
+            }
+        }
+    };
+    let empty = LocalDb::default();
+    let db = loaded.as_ref().unwrap_or(&empty);
+    let view = gsa_install::abi_view(db);
+    for (movement, inputs) in moves.iter_mut().zip(drift_inputs) {
+        for (pkgname, provides) in inputs {
+            for drift in gsa_abi::provide_drift(&pkgname, &provides, &view) {
+                if !movement.changed_provides.contains(&drift) {
+                    movement.changed_provides.push(drift);
+                }
+            }
+        }
+    }
+
+    let planned: BTreeSet<String> = selection
+        .listed
+        .iter()
+        .map(|(_, id)| id.as_str().to_string())
+        .collect();
+    let plan = plan_waves(&WaveInputs {
+        graph,
+        subs: &subs,
+        moves: &moves,
+        installed: db_readable.then_some(&view),
+        installed_recipes: world.map(crate::world::InstalledWorld::recipe_ids),
+        planned: &planned,
+        recipe_of_name,
+    });
+    for wave in &plan.waves {
+        for member in &wave.members {
+            for provider in &wave.providers {
+                let _ = writeln!(
+                    out,
+                    "abi-wave {} {} {}",
+                    provider,
+                    member.id,
+                    member.basis.wire()
+                );
+            }
+        }
+    }
+    // §E.3 refusal rows for a wave the operator DID ask for. `--leaf` is
+    // exact selection (§B.8/§C.3): an unnamed member never gates the run.
+    if !selection.leaf {
+        for row in plan.refusal_rows() {
+            let _ = writeln!(out, "{}", row.render());
+        }
+    }
+    for (provider, consumer) in &plan.stale_records {
+        let _ = writeln!(out, "abi-stale-record {provider} {consumer} dead-record");
+    }
+    // Diagnostics are already rendered; `--leaf` then takes the wave out of
+    // the plan (no additions, no refusal rows) — one decision site.
+    let plan = if selection.leaf { plan.exact() } else { plan };
+    Ok(WaveCheck {
+        additions: plan.additions,
+        uncovered: !plan.uncovered.is_empty(),
+    })
+}
+
+/// Append computed wave additions to the plan (anchors continue past the
+/// closure: `closure_size + n`). Listing order does not steer dispatch —
+/// the supervisor honours the build-order edges — but every anchor stays a
+/// distinct 1-based position.
+pub(crate) fn extend_selection(selection: &mut Selection, additions: &[String]) {
+    // Anchors continue past BOTH the closure and anything already appended
+    // (a run can add prerequisites and then wave members): every anchor stays
+    // a distinct 1-based position, and no existing anchor renumbers.
+    let mut next = selection
+        .closure_size
+        .max(selection.listed.iter().map(|(a, _)| *a).max().unwrap_or(0));
+    for id in additions {
+        next += 1;
+        selection.listed.push((
+            next,
+            RecipeId::new(id).expect("additions come from the topology"),
+        ));
+    }
+}
+
+/// For every parked row, the failed/deferred packages whose event parked it
+/// (contract §I.4.1: the prose names the failure that parked each member).
+/// Derived once from the same rows plus the topology closure — the prose
+/// rendering never re-derives state.
+fn parked_by(graph: &Graph<'_>, rows: &[OutcomeRow]) -> Vec<(String, Vec<String>)> {
+    rows.iter()
+        .filter(|row| row.status == RowStatus::Parked)
+        .map(|row| {
+            let mut responsible: Vec<String> = Vec::new();
+            let idx = graph.index_of(row.pkg.as_str());
+            for root in rows {
+                let event_matches = match row.reason.as_str() {
+                    "waits-on-failed" | "coupled-batch" => root.status == RowStatus::Failed,
+                    "waits-on-deferred" => root.status == RowStatus::Deferred,
+                    _ => false,
+                };
+                if !event_matches || root.pkg == row.pkg {
+                    continue;
+                }
+                let root_idx = graph.index_of(root.pkg.as_str());
+                let consumes = match (idx, root_idx) {
+                    (Some(leaf), Some(seed)) => graph.consumer_closure(&[seed]).contains(&leaf),
+                    _ => false,
+                };
+                let batch_mates = row.reason == "coupled-batch"
+                    && idx.is_some()
+                    && root_idx.is_some()
+                    && graph.coupled_batches().iter().any(|batch| {
+                        batch.members.iter().any(|m| m.id == row.pkg)
+                            && batch.members.iter().any(|m| m.id == root.pkg)
+                    });
+                if consumes || batch_mates {
+                    responsible.push(root.pkg.as_str().to_string());
+                }
+            }
+            (row.pkg.as_str().to_string(), responsible)
+        })
+        .collect()
+}
+
+/// The plan's soname advisory (R2-maya-3): a plan that MOVES a library
+/// provider forward names the sonames the host has TODAY and the gate that
+/// decides the C-ABI question — its silence read as "this plan promises no
+/// ABI change", so a 3.x → 4.x bump looked as harmless as a patch release.
+///
+/// The version comparison is `-Qu`/`-Su`'s ONE derivation
+/// (`prepare::stale_set`), so the two surfaces cannot disagree about what is
+/// moving. What a plan CANNOT know is the new sonames — nothing is built yet —
+/// so it never guesses from the version number: `abi-soname` refuses a moved
+/// provide outright and the wave rebuilds the pinned consumers (contract
+/// §E.3/§M). An unreadable installed database costs the advisory, never the
+/// plan (rule 71: say it, do not guess).
+fn soname_advisory(
+    root: &Path,
+    ctx: &select::Ctx<'_>,
+    inv: &Invocation,
+    installed: Option<&LocalDb>,
+    ids: &[RecipeId],
+    err: &mut dyn Write,
+) {
+    let loaded;
+    let installed = match installed {
+        Some(db) => db,
+        None => {
+            let db = load_installed_db_for_update(inv.config.as_deref().map(Path::new));
+            let Ok(db) = db else {
+                let _ = writeln!(
+                    err,
+                    "{}",
+                    legacy(
+                        Line::Warning,
+                        "note: ",
+                        "soname advisory skipped — the installed database cannot be read, so the host's sonames are unknown"
+                    )
+                );
+                return;
+            };
+            loaded = db;
+            &loaded
+        }
+    };
+    for row in prepare::stale_set(root, ctx.graph, ctx.db, installed, ids) {
+        let Some(meta) = ctx.db.get(row.id.as_str()) else {
+            continue;
+        };
+        let mut sonames: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for pkgname in meta.pkgnames() {
+            let Some(pkg) = installed.get(&pkgname) else {
+                continue;
+            };
+            for provide in &pkg.provides {
+                let name = gsa_model::abi::provide_name(provide);
+                if gsa_model::abi::is_soname_name(name) {
+                    sonames.insert(name.to_string());
+                }
+            }
+        }
+        if sonames.is_empty() {
+            continue;
+        }
+        let _ = writeln!(
+            err,
+            "{}",
+            output_line(
+                Line::Note,
+                format!(
+                    "{}: installed {} ships {}; this plan builds {} — whether those sonames move is decided at install (abi-soname refuses a solo install of a moved provide, and the consumer wave rebuilds its pinned consumers), never by the version number alone",
+                    row.id.as_str(),
+                    row.installed.as_deref().unwrap_or("-"),
+                    sonames.into_iter().collect::<Vec<_>>().join(", "),
+                    row.tracked
+                )
+            )
+        );
+    }
+}
+
+/// A run that refused to start (contract §G.1 rc 3; §H.1: the record is
+/// emitted on refusal paths too). Every row is `never-started
+/// <reason>` — `preflight-refused` (§H.3) for an install run whose
+/// `sudo -n` preflight failed, `startup-refused` (an additive reason key,
+/// §H.2) for state/startup refusals.
+fn refuse_before_dispatch(
+    inv: &Invocation,
+    selection: &Selection,
+    budget: &Budget,
+    state_dir: &std::path::Path,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    class: RefusalClass,
+) -> Exit {
+    let outcomes: Vec<OutcomeRow> = selection
+        .listed
+        .iter()
+        .map(|(_, id)| OutcomeRow {
+            pkg: id.clone(),
+            status: RowStatus::NeverStarted,
+            rc: None,
+            dur: None,
+            reason: class.key().to_string(),
+        })
+        .collect();
+    let order: Vec<RecipeId> = selection.listed.iter().map(|(_, id)| id.clone()).collect();
+    let plan_action = if inv.family == crate::args::Family::B {
+        PlanAction::Build
+    } else {
+        PlanAction::BuildInstall
+    };
+    let plan: Vec<PlanRow> = order
+        .iter()
+        .map(|id| PlanRow {
+            pkg: id.clone(),
+            action: plan_action.clone(),
+            reason: "ok".to_string(),
+        })
+        .collect();
+    emit_refusal_record(inv, plan, order, outcomes, budget, state_dir, out, err);
+    Exit::Refuse(Refusal::recorded(class))
+}
+
+/// A run the pre-dispatch pass refused (§G.1 rc 3 — integrity stop or a
+/// named sync refusal): the offending package is `failed 1 - <reason>`,
+/// everything else `never-started - - startup-refused`, and the plan rows
+/// keep the planned action (the run-record refusal precedent).
+fn refuse_prepared(
+    inv: &Invocation,
+    selection: &Selection,
+    budget: &Budget,
+    state_dir: &std::path::Path,
+    prepared: &prepare::Prepared,
+    at: usize,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Exit {
+    let order: Vec<RecipeId> = selection.listed.iter().map(|(_, id)| id.clone()).collect();
+    let build_install = inv.family != crate::args::Family::B;
+    let plan = prepared.plan_rows(&order, build_install);
+    // The row carries the §H.3 reason key verbatim; the class only carries
+    // the rc, and falls back to the startup class for keys outside the
+    // refusal roster (e.g. `toolchain-identity`).
+    let class = match &prepared.packages[at].plan {
+        prepare::NodePlan::Refuse { reason } => RefusalClass::from_key(reason),
+        _ => None,
+    }
+    .unwrap_or(RefusalClass::StartupRefused);
+    let outcomes: Vec<OutcomeRow> = order
+        .iter()
+        .enumerate()
+        .map(|(index, id)| {
+            if index == at {
+                let reason = match &prepared.packages[index].plan {
+                    prepare::NodePlan::Refuse { reason } => reason.clone(),
+                    _ => "startup-refused".to_string(),
+                };
+                OutcomeRow {
+                    pkg: id.clone(),
+                    status: RowStatus::Failed,
+                    rc: Some(1),
+                    dur: None,
+                    reason,
+                }
+            } else {
+                OutcomeRow {
+                    pkg: id.clone(),
+                    status: RowStatus::NeverStarted,
+                    rc: None,
+                    dur: None,
+                    reason: "startup-refused".to_string(),
+                }
+            }
+        })
+        .collect();
+    emit_refusal_record(inv, plan, order, outcomes, budget, state_dir, out, err);
+    Exit::Refuse(Refusal::recorded(class))
+}
+
+/// The one refusal-record emitter: plan + order + outcome rows → the three
+/// renderings, `refused` outcome (§G.1 rc 3). Every caller returns the
+/// typed [`Exit::Refuse`] afterwards — the code is not this function's to
+/// pick.
+fn emit_refusal_record(
+    inv: &Invocation,
+    plan: Vec<PlanRow>,
+    order: Vec<RecipeId>,
+    outcomes: Vec<OutcomeRow>,
+    budget: &Budget,
+    state_dir: &std::path::Path,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) {
+    let run_outcome = RunOutcome::compute(&outcomes, inv.fail_fast, false, true);
+    debug_assert_eq!(
+        run_outcome.rc,
+        crate::RC_REFUSED,
+        "a refusal record must carry the refusal class (§G.1)"
+    );
+    // A refused run never reached fetch-ahead participation (owner decision
+    // 5: the scalar counts a build run's prefetch advisories only).
+    let mut record = record::build_run_record(
+        inv,
+        &inv.targets,
+        &inv.ranges,
+        Some(budget),
+        plan,
+        order,
+        outcomes,
+        &run_outcome,
+        None,
+    );
+    // A refused run built nothing: no compiler is named, but the record still
+    // answers WHEN the run started and when the refusal happened (§H.2).
+    record.stamp.started = Some(record::run_started());
+    record.stamp.ended = Some(gsa_model::epoch_now());
+    let _ = write!(
+        out,
+        "{}",
+        render::render_run_prose(&record, &state_dir.join("logs"), &[], None)
+    );
+    // A refused run is still a completed run record (§H.1) — persisted
+    // like every other emission through the one store path.
+    record::finish_run_record(out, &record, state_dir, err);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_order_ids, later_after, later_after_settled, wave_check, WaveGate};
+    use crate::select::Selection;
+    use gsa_model::RecipeId;
+    use std::path::PathBuf;
+
+    /// A per-process scratch state root, removed again by [`scratch`]'s
+    /// caller. Nothing outside it is touched (the fixture-battery rule).
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "gsa-cli-build-{name}-{}-{}",
+            std::process::id(),
+            std::thread::current()
+                .name()
+                .unwrap_or("t")
+                .replace(':', "_")
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    fn selection_of(ids: &[&str]) -> Selection {
+        Selection {
+            listed: ids
+                .iter()
+                .enumerate()
+                .map(|(n, id)| (n + 1, RecipeId::new(*id).expect("fixture id")))
+                .collect(),
+            closure_size: ids.len(),
+            expansion_added: 0,
+            notes: Vec::new(),
+            leaf: false,
+            prerequisites_added: Vec::new(),
+            expansion_skipped: Vec::new(),
+        }
+    }
+
+    /// The ABI wave gate is fail-closed (§G.1 rc 3): a state root that
+    /// exists but cannot be read means the consumer wave is UNKNOWN. It used
+    /// to note-and-continue with an empty wave, so the run silently skipped
+    /// the gate and could build a provider past its consumers.
+    #[test]
+    fn an_unreadable_state_root_refuses_the_wave_gate_instead_of_carrying_on() {
+        let dir = scratch("wave-gate");
+        // A directory where the subscription-records FILE belongs: the path
+        // exists, so it is not the clean-checkout case, but it is no store.
+        std::fs::create_dir_all(dir.join("abi").join("subscriptions")).expect("subscriptions dir");
+        let records = vec![record("glib2-git", &[]), record("gtk4-git", &["glib2-git"])];
+        let graph = gsa_graph::Graph::build(&records).expect("acyclic fixture");
+        let selection = selection_of(&["glib2-git", "gtk4-git"]);
+        let mut out: Vec<u8> = Vec::new();
+        let mut err: Vec<u8> = Vec::new();
+        let result = wave_check(
+            &mut out,
+            &mut err,
+            &graph,
+            &selection,
+            &WaveGate {
+                state_dir: &dir,
+                conf: None,
+                recipe_of_name: &std::collections::BTreeMap::new(),
+                world: None,
+                installed: None,
+            },
+        );
+        let error = match result {
+            Ok(_) => panic!("unreadable state must refuse the wave gate, not skip it"),
+            Err(error) => error.0,
+        };
+        assert!(
+            error.contains("ABI wave check refused"),
+            "the refusal names itself: {error}"
+        );
+        let note = String::from_utf8(err).expect("utf-8 note");
+        assert!(
+            !note.contains("skipped"),
+            "the gate must never note-and-continue: {note}"
+        );
+        // A root that does NOT exist stays the clean-checkout case: nothing
+        // was ever recorded, so there is no observable token move.
+        let absent = dir.join("absent");
+        let mut err: Vec<u8> = Vec::new();
+        assert!(wave_check(
+            &mut out,
+            &mut err,
+            &graph,
+            &selection,
+            &WaveGate {
+                state_dir: &absent,
+                conf: None,
+                recipe_of_name: &std::collections::BTreeMap::new(),
+                world: None,
+                installed: None,
+            },
+        )
+        .is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn order(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn record(id: &str, edges: &[&str]) -> gsa_model::TopologyRecord {
+        gsa_model::TopologyRecord {
+            id: gsa_model::RecipeId::new(id).expect("fixture id"),
+            path: format!("{id}/PKGBUILD"),
+            groups: Vec::new(),
+            edges: edges
+                .iter()
+                .map(|e| gsa_model::RecipeId::new(*e).expect("fixture edge"))
+                .collect(),
+            tags: Vec::new(),
+            source_line: 1,
+        }
+    }
+
+    /// Rule 25(d) is ORDER truth: a consumer strictly after the provider is
+    /// covered even when its lane already landed (parallel lanes finish out
+    /// of order — the completion-based remainder false-refused icu-git over
+    /// exactly this, 2026-10-30).
+    #[test]
+    fn later_after_covers_every_id_strictly_after_the_provider() {
+        let o = order(&["a", "provider", "c", "d"]);
+        assert_eq!(later_after(&o, "provider"), order(&["c", "d"]));
+    }
+
+    /// The completion-based remainder's opposite bug: an id BEFORE the
+    /// provider is never coverage, no matter what has landed.
+    #[test]
+    fn later_after_never_covers_ids_before_the_provider() {
+        let o = order(&["before", "provider", "after"]);
+        assert_eq!(later_after(&o, "provider"), order(&["after"]));
+    }
+
+    /// The landed-consumer hole (2026-10-31 review): a consumer that
+    /// already settled built against the PREVIOUS provider generation and
+    /// is un-repairable in-run — order position alone must not cover it,
+    /// while a still-queued later consumer stays coverage.
+    #[test]
+    fn later_after_settled_excludes_already_landed_consumers() {
+        let o = order(&["provider", "early", "queued"]);
+        assert_eq!(
+            later_after_settled(&o, "provider", &order(&["early"])),
+            order(&["queued"])
+        );
+        assert_eq!(
+            later_after_settled(&o, "provider", &[]),
+            order(&["early", "queued"])
+        );
+    }
+
+    /// A provider missing from the order covers nothing (fail closed).
+    #[test]
+    fn later_after_unknown_provider_covers_nothing() {
+        let o = order(&["a", "b"]);
+        assert!(later_after(&o, "stranger").is_empty());
+        assert!(later_after(&[], "a").is_empty());
+    }
+
+    /// The additions path: `extend_selection` APPENDS wave additions after
+    /// the ids that consume them, while the supervisor dispatches by the
+    /// build-order edges — coverage must read the build order, or a
+    /// dragged-in provider false-refuses its own listed-earlier consumer
+    /// (the icu-git wall class through the additions door).
+    #[test]
+    fn coverage_reads_build_order_not_listing_order() {
+        let records = vec![record("consumer", &["provider"]), record("provider", &[])];
+        let graph = gsa_graph::Graph::build(&records).expect("acyclic fixture");
+        let listed = order(&["consumer", "provider"]);
+        let listed_ids: Vec<gsa_model::RecipeId> = listed
+            .iter()
+            .map(|id| gsa_model::RecipeId::new(id.as_str()).expect("fixture id"))
+            .collect();
+        let built = build_order_ids(&graph, &listed_ids);
+        assert_eq!(later_after(&built, "provider"), order(&["consumer"]));
+    }
+
+    #[test]
+    fn load_installed_db_for_update_honors_config_and_refuses_missing_db() {
+        let dir = scratch("update-db-conf");
+        let db = dir.join("custom-db");
+        let pkg = db.join("local/demo-1.0-1");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(pkg.join("desc"), "%NAME%\ndemo\n\n%VERSION%\n1.0-1\n\n").unwrap();
+        let conf = dir.join("pacman.conf");
+        std::fs::write(&conf, format!("[options]\nDBPath = {}\n", db.display())).unwrap();
+
+        let loaded = super::load_installed_db_for_update(Some(&conf))
+            .expect("custom --config DBPath loads cleanly");
+        assert!(loaded.packages().iter().any(|p| p.name == "demo"));
+
+        let missing_conf = dir.join("missing.conf");
+        let err = super::load_installed_db_for_update(Some(&missing_conf))
+            .expect_err("missing --config must refuse");
+        assert!(
+            matches!(
+                err,
+                crate::exit::Exit::Refuse(ref r)
+                    if r.class == crate::exit::RefusalClass::StartupRefused
+            ),
+            "missing --config must return StartupRefused (rc 3)"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

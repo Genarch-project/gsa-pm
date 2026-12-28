@@ -1,0 +1,32 @@
+[package]
+name = "gsa-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The gsa binary: action-pass argv parsing, selection semantics, and the read-only command surface"
+
+[[bin]]
+name = "gsa"
+path = "src/main.rs"
+
+[dependencies]
+gsa-model = { workspace = true }
+gsa-topo = { workspace = true }
+gsa-recipe = { workspace = true }
+gsa-graph = { workspace = true }
+gsa-abi = { workspace = true }
+gsa-sched = { workspace = true }
+gsa-build = { workspace = true }
+gsa-install = { workspace = true }
+gsa-fetch = { workspace = true }
+gsa-qa = { workspace = true }
+gsa-state = { workspace = true }
+gsa-maint = { workspace = true }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sha1.workspace = true
+tar.workspace = true
+toml = "0.8"
+libc = "0.2"

@@ -1,0 +1,1408 @@
+//! Pre-build preparation (contract §B.4/§B.8): the recipe version-sync
+//! pass, the GCC toolchain drift
+//! gate, the `--skip`/`--skip-built` freshness claims, and the `-Su` stale
+//! set. One pass runs per selected recipe in canonical build order BEFORE any
+//! lane dispatches, and its answers become the run's plan rows (`skip
+//! <reason>`, §H.2) and pre-settled outcomes (deferrals, refusals):
+//!
+//! 1. **toolchain drift gate** (`gsa_recipe::toolchain`): a missing/changed
+//!    GCC build-identity marker forces the one-time clean (trees + archives +
+//!    VCS baselines) even under `--skip`. When a skip claim is in play the
+//!    freshness decision runs BEFORE the clean (fish `build_package`'s
+//!    pre-check) so an unreachable ref still defers with its evidence intact.
+//! 2. **version-sync** (`gsa_recipe::sync`, rule 18) unless `--no-sync`:
+//!    the Arch provider pass for untagged `packages/stable` recipes, the
+//!    nvchecker path for `version-sync=nvchecker` tagged recipes. Rewrite +
+//!    anchor, transactional, left UNCOMMITTED. A provider outage is a
+//!    deferral (`anchoring-refused` / `source-unfetchable` /
+//!    `upstream-unverified`), never an invented version; a published-checksum
+//!    disagreement is an integrity stop (run-wide abort, rc 3).
+//! 3. **skip claim** (`gsa_recipe::freshness`) under `--skip` / `--skip-built`:
+//!    only when the sync established "nothing to do" (`skip_allowed`), and
+//!    with `absorb_wait` = the consumer chain can absorb a deferral (fish
+//!    `unverifiable_defer_plan`, waiter cap 3).
+//!
+//! Everything external resolves through
+//! `PATH` — including the transport-retry backoff, which shells out to
+//! `sleep` so fixtures can cap it (`tests/lib/fixture-lib.bash` `stub_sleep`,
+//! the fish-era convention this port keeps).
+
+use crate::output::{line as output_line, Line};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use gsa_graph::Graph;
+use gsa_model::{PlanAction, PlanRow, RecipeId, Tag};
+use gsa_recipe::freshness::{self, ProbeOptions, SkipMode, Verdict};
+use gsa_recipe::sync::{
+    self, AnchorOutcome, NvcheckerRunner, ProviderError, ProviderFamily, SyncOutcome, SyncPolicy,
+    SyncReport, VersionProvider,
+};
+use gsa_recipe::toolchain;
+
+use crate::args::Invocation;
+use crate::exit::RefusalClass;
+use crate::select::{self, Ctx, Selection};
+
+mod diagnosis;
+pub(crate) use diagnosis::Diagnosis;
+
+/// How many transitive consumers may wait on one parked recipe before the
+/// chain "cannot absorb the wait" (fish `_DEFER_WAITER_CAP`).
+pub const DEFER_WAITER_CAP: usize = 3;
+
+/// What the pre-dispatch pass decided for one selected recipe.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NodePlan {
+    /// Build normally (the detail names why, for the package log).
+    Build { reason: String },
+    /// Claim the built set: no lane, but on `-S` the claimed archives still
+    /// install before consumers compile (§B.8 `--skip`).
+    Skip {
+        /// The §H.3 claim key: `ok` / `skip-built` / `freshness-waived` /
+        /// `abi-provider-waived`.
+        reason: String,
+        /// The claimed archive set.
+        archives: Vec<PathBuf>,
+    },
+    /// Park the recipe (lane rc 99 class): `anchoring-refused` /
+    /// `source-unfetchable` / `upstream-unverified` (§H.3).
+    Defer { reason: String },
+    /// Fail-closed refusal class (§G.1 rc 3): integrity stop or a named sync
+    /// refusal. The run aborts before dispatch.
+    Refuse { reason: String },
+}
+
+/// One recipe's preparation outcome.
+pub struct PackagePrep {
+    pub plan: NodePlan,
+    /// Loud per-recipe lines (waivers, drift notes, provider errors) —
+    /// rendered to stderr and never re-derived.
+    pub log: Vec<String>,
+    pub(crate) diagnosis: Option<Diagnosis>,
+}
+
+/// The whole pass over one selection, in canonical build order.
+pub struct Prepared {
+    pub packages: Vec<PackagePrep>,
+}
+
+impl Prepared {
+    /// Plan rows for the run record (§H.2): `skip <reason>` for a claim,
+    /// the family's build action otherwise.
+    pub fn plan_rows(&self, ids: &[RecipeId], build_install: bool) -> Vec<PlanRow> {
+        let default = if build_install {
+            PlanAction::BuildInstall
+        } else {
+            PlanAction::Build
+        };
+        ids.iter()
+            .zip(&self.packages)
+            .map(|(id, prep)| {
+                let (action, reason) = match &prep.plan {
+                    NodePlan::Skip { reason, .. } => (PlanAction::Skip, reason.clone()),
+                    _ => (default, "ok".to_string()),
+                };
+                PlanRow {
+                    pkg: id.clone(),
+                    action,
+                    reason,
+                }
+            })
+            .collect()
+    }
+
+    /// The first refusal, if any (its index into the selection).
+    pub fn first_refusal(&self) -> Option<usize> {
+        self.packages
+            .iter()
+            .position(|p| matches!(p.plan, NodePlan::Refuse { .. }))
+    }
+}
+
+/// The pass configuration the flags resolve to (§B.8).
+pub struct PassConfig {
+    /// `--skip` / `--skip-built` / none.
+    pub skip_mode: Option<SkipMode>,
+    /// The resolved `--vcs-skip-tolerance` (flag beats env beats default).
+    pub tolerance: u64,
+    /// `--no-sync`: no provider query, no anchoring, no rewrite.
+    pub no_sync: bool,
+    /// Loud resolver notes (a rejected `GSA_VCS_SKIP_TOLERANCE`, …) the
+    /// caller must print: a silently ignored knob would make skip decisions
+    /// unexplainable.
+    pub notes: Vec<String>,
+    /// The resolved `SRCDEST` mirror root (`config::resolve_srcdest`), the one
+    /// place the snapshot-pin pass reads a recipe's own bare clone from.
+    /// `None` when the ladder cannot answer: a pinned recipe then defers
+    /// instead of guessing a path.
+    pub srcdest: Option<PathBuf>,
+    /// Source of Git history for staged local recipes.
+    pub workspace: Option<PathBuf>,
+    pub catalog: std::collections::BTreeMap<String, crate::catalog::RecipePolicy>,
+    pub pacman_conf: Option<PathBuf>,
+    pub external: std::collections::BTreeSet<String>,
+    pub protected_profiles: std::collections::BTreeMap<String, crate::profile_run::ProtectedInputs>,
+}
+
+/// Resolve the pass configuration from an invocation; `Err` is a usage-class
+/// message naming the flag (rc 2).
+pub fn pass_config(inv: &Invocation) -> Result<PassConfig, String> {
+    // `args::parse` validated the spelling once; this is the typed value.
+    let resolution = freshness::resolve_vcs_skip_tolerance(inv.vcs_skip_tolerance);
+    // One skip MODE per run (§B.8): the two claims are different analyses,
+    // not combinable. `args::parse` refuses the both-set spelling at parse
+    // time; this gate keeps the invariant at the seam itself for callers
+    // that construct an Invocation directly — never silent precedence.
+    let skip_mode = match (inv.skip, inv.skip_built) {
+        (true, true) => {
+            return Err(
+                "cannot combine --skip with --skip-built (pick one skip claim: --skip is freshness-gated, --skip-built is the built-set claim)"
+                    .to_string(),
+            )
+        }
+        (true, false) => Some(SkipMode::Skip),
+        (false, true) => Some(SkipMode::SkipBuilt),
+        (false, false) => None,
+    };
+    Ok(PassConfig {
+        skip_mode,
+        tolerance: resolution.tolerance,
+        no_sync: inv.no_sync,
+        notes: resolution.warning.into_iter().collect(),
+        srcdest: gsa_model::config::resolve_srcdest(),
+        workspace: None,
+        catalog: Default::default(),
+        external: Default::default(),
+        protected_profiles: Default::default(),
+        pacman_conf: inv.config.as_deref().map(PathBuf::from),
+    })
+}
+
+/// The short form of a commit sha for a message (the pass's own `-Syu` render
+/// keeps its 12-character spelling in `gsa_recipe::sync`).
+fn short_sha_text(sha: &str) -> String {
+    sha.chars().take(12).collect()
+}
+
+/// The PATH-resolved backoff sleeper: fixtures cap latency with a `sleep`
+/// stub (fixture-lib.bash `stub_sleep`), the fish-era convention this port
+/// keeps — the sleep must therefore be a PATH command, never
+/// `std::thread::sleep`. A missing `sleep` binary falls back to a real sleep.
+fn path_sleep(d: Duration) {
+    let ok = Command::new("sleep")
+        .arg(format!("{}", d.as_secs_f64()))
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !ok {
+        std::thread::sleep(d);
+    }
+}
+
+/// Can this recipe's consumer chain absorb a deferral? (fish
+/// `unverifiable_defer_plan`: waiters ≤ [`DEFER_WAITER_CAP`] — a package with
+/// no consumers may always park.)
+fn absorb_wait(graph: &Graph<'_>, idx: usize) -> bool {
+    let closure = graph.consumer_closure(&[idx]);
+    closure.len().saturating_sub(1) <= DEFER_WAITER_CAP
+}
+
+/// The recipe's expanded `source=()` entries (the way makepkg reads them);
+/// `None` when the array cannot be evaluated (eval failure = never claim
+/// fresh).
+fn recipe_sources(recipe_dir: &Path) -> Result<Vec<String>, sync::EvalError> {
+    sync::pkgbuild_array_checked(recipe_dir, "source")
+}
+
+/// The nvchecker provider for one opted-in recipe: the tracker section is
+/// keyed by the same identity rule [`sync::RecipeInfo::read`] applies —
+/// pkgbase first, the single pkgname second (split recipes like
+/// `zen-browser-pgo` name the tracker section for their one output), the
+/// directory name last — and the identity comes from the SAME section —
+/// never guessed.
+fn nvchecker_provider(
+    recipe_dir: &Path,
+    repo_root: &Path,
+    pkgbase: &str,
+) -> Result<Box<dyn VersionProvider>, String> {
+    let runner = NvcheckerRunner {
+        config: recipe_dir.join(".nvchecker.toml"),
+        repo_root: repo_root.to_path_buf(),
+    };
+    let dir_name = recipe_dir
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let single_pkgname = match sync::pkgbuild_array_checked(recipe_dir, "pkgname") {
+        Ok(names) if names.len() == 1 => names.into_iter().next().unwrap_or_default(),
+        _ => String::new(),
+    };
+    let mut keys: Vec<String> = Vec::new();
+    for key in [pkgbase.to_string(), single_pkgname, dir_name] {
+        if !key.is_empty() && !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    let mut last_error = String::from("cannot classify the nvchecker provider");
+    for key in &keys {
+        match runner.provider_identity(key) {
+            Ok((ProviderFamily::Aur, id)) => {
+                return Ok(Box::new(sync::AurProvider::new(runner, id)));
+            }
+            Ok((ProviderFamily::Github, id)) => {
+                return Ok(Box::new(sync::GithubProvider::new(runner, id)));
+            }
+            Ok((family, _)) => {
+                return Err(format!(
+                    "unsupported nvchecker provider family {family:?} (section {key:?})"
+                ));
+            }
+            Err(ProviderError::Unsupported(m)) => return Err(m),
+            Err(ProviderError::Invalid(m)) => last_error = m,
+            Err(e) => return Err(format!("{e}")),
+        }
+    }
+    Err(last_error)
+}
+
+/// Prepare the selected recipe in its working directory before building.
+fn sync_recipe(
+    recipe_dir: &Path,
+    root: &Path,
+    idx: usize,
+    graph: &Graph<'_>,
+    srcdest: Option<&Path>,
+    catalog: Option<&crate::catalog::RecipePolicy>,
+    conf: Option<&Path>,
+) -> SyncReport {
+    use gsa_topo::UpdateMode;
+    let policy = SyncPolicy {
+        repo_root: root.to_path_buf(),
+    };
+    // The snapshot pass owns a `#commit=` pin EXCEPT under `packages/stable`,
+    // which the Arch provider owns (its placement gate is `sync_arch`'s, and
+    // its pins are release anchors — `#commit=` at a tag — rather than the
+    // weekly snapshots this pass advances). `snapshot_source` answers
+    // `NotASnapshot` for everything else, so the recipe's own source plus
+    // this one placement exclusion is the whole dispatch: no tag, no group
+    // and no name decides it.
+    let stable_staged = recipe_dir.starts_with(root.join("packages").join("stable"));
+    let nvchecker = graph.record(idx).tags.contains(&Tag::VersionSyncNvchecker);
+    if let Some(entry) = catalog {
+        if matches!(entry.mode, UpdateMode::Stable) && !nvchecker {
+            return sync::sync_arch_recipe(
+                recipe_dir,
+                &sync::ArchOfficial,
+                &policy,
+                &entry.stock,
+                conf,
+            );
+        }
+    }
+    let use_snapshot = catalog.map_or(!stable_staged, |entry| {
+        matches!(entry.mode, UpdateMode::WeeklySnapshot)
+    });
+    if let Some(snapshot) = use_snapshot
+        .then(|| sync::snapshot_source(recipe_dir))
+        .and_then(Result::ok)
+    {
+        let Some(srcdest) = srcdest else {
+            // Absent EVIDENCE, the same arm `mirror-missing` takes: no SRCDEST
+            // means no mirror could be read, which is fetchable state, not a
+            // defective recipe. Folding it into a refusal would abort a
+            // full-set `-Syu` on a host whose ladder answers nothing.
+            let pkg = recipe_dir
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            return SyncReport {
+                pkg: pkg.clone(),
+                outcome: SyncOutcome::Deferred {
+                    reason: sync::DeferReason::SourceUnfetchable,
+                    message: format!(
+                        "{pkg}: snapshot pin {} cannot be advanced — no SRCDEST resolved, so the source mirror is unreachable",
+                        short_sha_text(&snapshot.commit)
+                    ),
+                    restored: sync::RestoreStatus::NothingToRestore,
+                },
+                anchor: None,
+                rows: Vec::new(),
+                log: Vec::new(),
+            };
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let boundary = sync::monday_boundary(now);
+        return sync::sync_snapshot(recipe_dir, root, srcdest, &boundary);
+    }
+    if catalog.is_some_and(|entry| matches!(entry.mode, UpdateMode::WeeklySnapshot)) {
+        return SyncReport {
+            pkg: graph.record(idx).id.to_string(),
+            outcome: SyncOutcome::Deferred {
+                reason: sync::DeferReason::SourceUnfetchable,
+                message: "weekly snapshot recipe has no readable pinned source".into(),
+                restored: sync::RestoreStatus::NothingToRestore,
+            },
+            anchor: None,
+            rows: Vec::new(),
+            log: Vec::new(),
+        };
+    }
+    if !nvchecker {
+        return sync::sync_arch(recipe_dir, &sync::ArchOfficial, &policy);
+    }
+    // Opted-in nvchecker path. The provider identity is read from the
+    // recipe's own tracker section; an unclassifiable/unsupported provider is
+    // a named refusal — never a guessed mapping.
+    let pkgbase = sync::pkgbuild_var(recipe_dir, "pkgbase").unwrap_or_default();
+    let pkg = recipe_dir
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let pkgbase = if pkgbase.is_empty() {
+        pkg.clone()
+    } else {
+        pkgbase
+    };
+    let provider = match nvchecker_provider(recipe_dir, root, &pkgbase) {
+        Ok(provider) => provider,
+        Err(message) => {
+            return SyncReport {
+                pkg,
+                outcome: SyncOutcome::Refused {
+                    class: sync::RefusalClass::UnsafeVersionText,
+                    message: format!(
+                        "cannot classify the nvchecker provider — {message}; version sync cannot rewrite blind"
+                    ),
+                    restored: sync::RestoreStatus::NothingToRestore,
+                },
+                anchor: None,
+                rows: Vec::new(),
+                log: Vec::new(),
+            };
+        }
+    };
+    sync::sync_nvchecker(recipe_dir, provider.as_ref(), &policy)
+}
+
+/// The typed classification of one sync report for the pre-dispatch pass —
+/// the fish `build_package` rc contract (0/1/3/4/99) as data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SyncClass {
+    /// Nothing to do (or rewritten cleanly): continue.
+    Continue,
+    /// Version/release moved: continue, but no skip claim may be made.
+    Rewritten,
+    /// Provider outage/anchoring refusal: park with this §H.3 reason.
+    Defer(&'static str),
+    /// Fail-closed (integrity stop or named refusal): run-wide abort (§G.1
+    /// rc 3) with this refusal class.
+    Refuse(RefusalClass),
+}
+
+enum DriftCleanError {
+    Busy { tree: PathBuf, pid: u32 },
+    Failed(String),
+}
+
+fn ensure_tree_idle(tree: &Path) -> Result<(), DriftCleanError> {
+    // A shared cache can be in use by another state root with its own lock.
+    if let Some(pid) = gsa_model::proc::tree_in_use(tree) {
+        return Err(DriftCleanError::Busy {
+            tree: tree.to_path_buf(),
+            pid,
+        });
+    }
+    Ok(())
+}
+
+/// Check all trees for active users before removing any cache evidence.
+fn drift_clean(recipe_dir: &Path) -> Result<(), DriftCleanError> {
+    use std::{fs, io};
+
+    let targets = toolchain::clean_targets(recipe_dir).map_err(|error| {
+        DriftCleanError::Failed(format!(
+            "cannot compute cleanup targets for {}: {error}",
+            recipe_dir.display()
+        ))
+    })?;
+    let mut trees = Vec::new();
+    for tree in targets.trees {
+        match fs::symlink_metadata(&tree) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(DriftCleanError::Failed(format!(
+                    "cannot inspect {}: {error}",
+                    tree.display()
+                )));
+            }
+        }
+        ensure_tree_idle(&tree)?;
+        trees.push(tree);
+    }
+    let removed = |path: &Path, result: io::Result<()>| match result {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(DriftCleanError::Failed(format!(
+            "cannot remove {}: {error}",
+            path.display()
+        ))),
+    };
+    for tree in trees {
+        // Removing an earlier large tree can take time. Check again before
+        // removing this one in case another process entered it since preflight.
+        ensure_tree_idle(&tree)?;
+        removed(&tree, fs::remove_dir_all(&tree))?;
+    }
+    for path in targets.archives.iter().chain(&targets.sidecars) {
+        removed(path, fs::remove_file(path))?;
+    }
+    Ok(())
+}
+
+/// Apply the missing build-order prerequisite expansion to a selection and
+/// announce it (contract §C.3, owner decision 2026-11-11). ONE seam for the
+/// three verbs that must agree on what a selection means: the build run, its
+/// dry-run plan, and the fetch run (`-Sw`, which must fetch the sources the
+/// build will need). `Err` carries the unreadable installed-DB message; the
+/// caller picks the refusal class its surface owes.
+pub fn apply_missing_prerequisites(
+    selection: &mut Selection,
+    ctx: &crate::select::Ctx<'_>,
+    installed: &gsa_install::LocalDb,
+    inv: &Invocation,
+    err: &mut dyn Write,
+) -> Result<(), String> {
+    let additions = missing_prerequisite_ids(selection, ctx, inv, installed)?;
+    for id in &additions {
+        let _ = writeln!(
+            err,
+            "{}",
+            output_line(
+                Line::Note,
+                format!("added build-order prerequisite {id} (not installed)")
+            )
+        );
+    }
+    merge_prerequisites(selection, &additions, ctx.graph);
+    Ok(())
+}
+
+/// The §C.3 additions a RUN of this selection makes, WITHOUT touching the
+/// selection — the answer `-Sl` needs. The listing keeps showing the
+/// selection as given (contract §C.3: prerequisites are not expanded as a
+/// rule, and the listing is the selection), but since it is the only surface
+/// an operator has before a run it NAMES the packages a run would add
+/// (R2-juno-5). `Err` is the unreadable-installed-DB message (rule 71).
+pub fn missing_prerequisite_ids(
+    selection: &Selection,
+    ctx: &crate::select::Ctx<'_>,
+    inv: &Invocation,
+    installed: &gsa_install::LocalDb,
+) -> Result<Vec<String>, String> {
+    Ok(
+        prerequisite_candidates(ctx, selection, inv.leaf, installed)?
+            .into_iter()
+            .map(|idx| ctx.graph.record(idx).id.as_str().to_string())
+            .collect(),
+    )
+}
+
+/// Merge prerequisite additions into the selection in BUILD ORDER: plan,
+/// record and dispatch carry the one topological order (§C.3), so an added
+/// prerequisite precedes its consumer instead of trailing the plan. Anchors
+/// are renumbered consecutively — they render the plan's row indices, and a
+/// range was already resolved against the listing before this point.
+pub(crate) fn merge_prerequisites(
+    selection: &mut Selection,
+    additions: &[String],
+    graph: &Graph<'_>,
+) {
+    let position = |id: &RecipeId| graph.index_of(id.as_str()).map(|idx| graph.position(idx));
+    if additions.is_empty()
+        && selection
+            .listed
+            .iter()
+            .is_sorted_by_key(|(_, id)| position(id))
+    {
+        return;
+    }
+    selection.prerequisites_added.extend(
+        additions
+            .iter()
+            .map(|id| RecipeId::new(id).expect("additions come from the topology")),
+    );
+    for id in additions {
+        selection.listed.push((
+            0,
+            RecipeId::new(id).expect("additions come from the topology"),
+        ));
+    }
+    selection.listed.sort_by_key(|(_, id)| position(id));
+    for (n, (anchor, _)) in selection.listed.iter_mut().enumerate() {
+        *anchor = n + 1;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SkipPolicy {
+    Ineligible,
+    Allowed,
+    ToolchainRebuild,
+}
+
+/// The `--skip` / `--skip-built` claim decision for one recipe (the pure
+/// port of fish `freshness_skip_decision`, minus the sync interleaving the
+/// pass owns).
+fn skip_decision(
+    recipe_dir: &Path,
+    id: &str,
+    state_dir: &Path,
+    cfg: &PassConfig,
+    policy: SkipPolicy,
+    graph: &Graph<'_>,
+    idx: usize,
+    log: &mut Vec<String>,
+    final_sources: Option<&[String]>,
+) -> (NodePlan, Option<Diagnosis>) {
+    let build = |reason: &str| {
+        (
+            NodePlan::Build {
+                reason: reason.into(),
+            },
+            None,
+        )
+    };
+    let mode = match cfg.skip_mode {
+        Some(mode) => mode,
+        None => return build("ok"),
+    };
+    if state_dir.join("abi-repair").join(id).exists() {
+        log.push(format!(
+            "{id}: pending ABI repair (a provider's soname surface moved) — forcing rebuild, not skip"
+        ));
+        return build("abi-repair-pending");
+    }
+    if policy == SkipPolicy::Ineligible {
+        return build("ok");
+    }
+    // Staging preserves file times but deliberately omits the workspace's .git.
+    let source = cfg
+        .workspace
+        .as_ref()
+        .filter(|_| !cfg.external.contains(id))
+        .map(|root| root.join(&graph.record(idx).path));
+    let history = source.as_deref().unwrap_or(recipe_dir);
+    let mut ctx = match freshness::collect_archive_evidence(id, mode, recipe_dir, history) {
+        Ok(ctx) => ctx,
+        Err(error) => {
+            log.push(format!("{id}: cannot establish archive discovery: {error}"));
+            return build("discovery-unestablished");
+        }
+    };
+    ctx.tolerance = cfg.tolerance;
+    ctx.absorb_wait = absorb_wait(graph, idx);
+
+    if mode == SkipMode::Skip {
+        let entries;
+        let evaluated = match final_sources {
+            Some(sources) => Ok(sources),
+            None => {
+                entries = recipe_sources(recipe_dir);
+                entries.as_deref()
+            }
+        };
+        let sources = match evaluated {
+            Ok(sources) => sources,
+            Err(_) => {
+                log.push(format!(
+                    "{id}: cannot evaluate the PKGBUILD source array — freshness is unverifiable; this run will not skip"
+                ));
+                return build("discovery-unestablished");
+            }
+        };
+        let opts = ProbeOptions {
+            tolerance: cfg.tolerance,
+            abi_provider: ctx.abi_provider,
+        };
+        for archive in &ctx.discovery.archives {
+            ctx.archives_probe.push(freshness::probe_archive(
+                archive,
+                sources,
+                &opts,
+                &mut path_sleep,
+            ));
+        }
+    }
+
+    match freshness::decide(&ctx) {
+        // An older complete archive can outlive version-scoped cleanup.
+        Verdict::Skip { .. } if policy == SkipPolicy::ToolchainRebuild => {
+            log.push(format!(
+                "{id}: rebuilding because cached archives predate the build identity change"
+            ));
+            build("toolchain-rebuild")
+        }
+        Verdict::Skip {
+            reason,
+            waiver_lines,
+            archives,
+        } => {
+            for line in &waiver_lines {
+                log.push(line.clone());
+            }
+            let names: Vec<String> = archives
+                .iter()
+                .filter_map(|a| a.file_name().map(|s| s.to_string_lossy().to_string()))
+                .collect();
+            log.push(format!("{id}: already built ({})", names.join(", ")));
+            (
+                NodePlan::Skip {
+                    reason: reason.to_string(),
+                    archives,
+                },
+                None,
+            )
+        }
+        Verdict::Defer { reason, detail } => {
+            log.push(format!("{id}: {detail}"));
+            log.push(format!(
+                "{id}: --skip cannot verify upstream VCS freshness — consumer chain can absorb the wait — parking this recipe (deferred)"
+            ));
+            log.push(
+                "  Nothing was built or installed; dependents wait (waits-on-deferred)."
+                    .to_string(),
+            );
+            (
+                NodePlan::Defer {
+                    reason: reason.to_string(),
+                },
+                Some(diagnosis::freshness(id, detail)),
+            )
+        }
+        Verdict::Build { reason } => {
+            // The detail is diagnostics, not a row reason (§H.3 keeps the
+            // rows to the named keys) — but it is still the run's explanation
+            // for a rebuild and must reach the log.
+            log.push(format!("{id}: {reason}"));
+            build(build_reason_key(&reason))
+        }
+    }
+}
+
+fn build_reason_key(reason: &str) -> &str {
+    reason.split(": ").next().unwrap_or(reason)
+}
+
+/// The privileged-PATH hint an absent-tool refusal owes. A privileged run
+/// inherits `sudo`'s PATH (`secure_path`), so a tool the operator's own shell
+/// finds outside those directories is invisible to the engine AND to every
+/// lane. Without the hint the message reads "not installed" and sends the
+/// operator to reinstall something that is already there.
+pub(crate) fn secure_path_hint(what: &str) -> String {
+    if gsa_model::privilege::build_user().is_some() {
+        format!(
+            "; a privileged run inherits sudo's PATH (secure_path), so a {what} installed outside those directories is invisible here even when your own shell finds it — install it under /usr/bin or another secure_path directory"
+        )
+    } else {
+        String::new()
+    }
+}
+
+/// Run the pre-dispatch pass over one selection, in canonical build order.
+/// `selection` is `select::build_selection`'s answer; `state_dir` gates the
+/// ABI-repair markers. Loud lines land in each [`PackagePrep::log`].
+pub fn prepare_all(
+    root: &Path,
+    state_dir: &Path,
+    graph: &Graph<'_>,
+    selection: &Selection,
+    cfg: &PassConfig,
+) -> Prepared {
+    let mut packages: Vec<PackagePrep> = Vec::new();
+    let mut aborted = false;
+    for (_, id) in &selection.listed {
+        let idx = graph.index_of(id.as_str()).expect("selection ids resolve");
+        let recipe_dir = root.join(&graph.record(idx).path);
+        if aborted {
+            packages.push(PackagePrep {
+                plan: NodePlan::Build {
+                    reason: "ok".to_string(),
+                },
+                log: Vec::new(),
+                diagnosis: None,
+            });
+            continue;
+        }
+        let prep = prepare_one(root, state_dir, graph, idx, id, &recipe_dir, cfg);
+        if matches!(prep.plan, NodePlan::Refuse { .. }) {
+            aborted = true;
+        }
+        packages.push(prep);
+    }
+    Prepared { packages }
+}
+
+fn prepare_one(
+    root: &Path,
+    state_dir: &Path,
+    graph: &Graph<'_>,
+    idx: usize,
+    id: &RecipeId,
+    recipe_dir: &Path,
+    cfg: &PassConfig,
+) -> PackagePrep {
+    let name = id.as_str();
+    let mut log: Vec<String> = Vec::new();
+    let external = cfg.external.contains(name);
+    let profile = match gsa_model::custom_build::read_policy(recipe_dir) {
+        Ok(policy) => policy,
+        Err(error) => {
+            return PackagePrep {
+                plan: NodePlan::Refuse {
+                    reason: "custom-profile-invalid".into(),
+                },
+                log: vec![format!("{name}: {error}")],
+                diagnosis: None,
+            };
+        }
+    };
+    let mut skip_allowed = !external;
+
+    // ── 1. compiler toolchain drift gate (docs/design/build-guide.md "Skip and
+    //       resume"; the identity folds in the engine's config bytes, rule 6) ─
+    let toolchain = match resolve_toolchain(name, graph.record(idx).toolchain(), recipe_dir) {
+        CompilerFamily::Resolved(toolchain) => toolchain,
+        unresolved => {
+            let (reason, error) = unresolved.refusal().expect("unresolved family");
+            return PackagePrep {
+                plan: NodePlan::Refuse {
+                    reason: reason.to_string(),
+                },
+                diagnosis: None,
+                log: vec![format!("{name}: {error}")],
+            };
+        }
+    };
+    // A compiler wrapper can change its effective identity without changing its file.
+    let identities = match toolchain::build_identities(toolchain) {
+        Ok(identity) => identity,
+        Err(error) => {
+            return PackagePrep {
+                plan: NodePlan::Refuse {
+                    reason: "toolchain-identity".to_string(),
+                },
+                diagnosis: None,
+                log: vec![format!(
+                    "{name}: could not determine the {toolchain} build identity ({error})"
+                )],
+            };
+        }
+    };
+    // A compiler that is not installed is not a toolchain: the identity's
+    // sentinel is DATA for the drift comparison (installing the compiler
+    // later reads as drift), but WRITING that marker after a build certifies
+    // a phantom — and the build itself cannot succeed. The family named on
+    // the command line is a claim the host must be able to honour (blind
+    // review, 2026-11-11).
+    if let Some(unavailable) = toolchain::unavailable_sentinel(toolchain) {
+        if identities
+            .current()
+            .starts_with(&format!("{toolchain}|{unavailable}|"))
+        {
+            log.push(format!(
+                "{name}: the {toolchain} compiler is not installed ({unavailable}) — install it or pick another --toolchain{}",
+                secure_path_hint("compiler")
+            ));
+            return PackagePrep {
+                plan: NodePlan::Refuse {
+                    reason: "toolchain-unavailable".to_string(),
+                },
+                log,
+                diagnosis: None,
+            };
+        }
+    }
+    let marker = gsa_model::custom_build::marker_id(name, profile.as_ref());
+    let identity_state = identities.check(state_dir, &marker);
+    let drifted = identity_state.forces_clean_rebuild();
+    if drifted && cfg.skip_mode.is_some() && !external {
+        // The ordering hard rule: resolve the selected refs BEFORE the drift
+        // clean destroys the archive and its baseline — act on the deferral
+        // only; a skip verdict falls through to the clean + rebuild.
+        let mut probe_log = Vec::new();
+        let (probe, diagnosis) = skip_decision(
+            recipe_dir,
+            name,
+            state_dir,
+            cfg,
+            SkipPolicy::Allowed,
+            graph,
+            idx,
+            &mut probe_log,
+            None,
+        );
+        if let NodePlan::Defer { reason } = probe {
+            log.extend(probe_log);
+            log.push(format!(
+                "{name}: --skip cannot verify upstream VCS freshness — parking before the drift clean (deferred)"
+            ));
+            return PackagePrep {
+                plan: NodePlan::Defer { reason },
+                log,
+                diagnosis,
+            };
+        }
+    }
+    if drifted {
+        // The clean is PER RECIPE (one marker each): name the recipe, or N
+        // cold recipes read as one global event reported N times
+        // (2026-11-11 blind-review finding).
+        log.push(format!("{name}: {identity_state}"));
+        if let Err(error) = drift_clean(recipe_dir) {
+            let plan = match error {
+                DriftCleanError::Busy { tree, pid } => {
+                    log.push(format!(
+                        "{name}: cache cleanup deferred because pid {pid} is working inside {}; wait for it to exit, then retry",
+                        tree.display()
+                    ));
+                    NodePlan::Defer {
+                        reason: "toolchain-cache-busy".into(),
+                    }
+                }
+                DriftCleanError::Failed(detail) => {
+                    log.push(format!(
+                        "{name}: toolchain-cleanup: {detail}; fix the cache path or access error, then retry"
+                    ));
+                    NodePlan::Refuse {
+                        reason: "toolchain-cleanup".into(),
+                    }
+                }
+            };
+            return PackagePrep {
+                plan,
+                diagnosis: None,
+                log,
+            };
+        }
+    }
+
+    // ── 2. version-sync ───────────────────────────────────────────
+    let catalog = cfg.catalog.get(name);
+    if !cfg.no_sync && !external {
+        let report = sync_recipe(
+            recipe_dir,
+            root,
+            idx,
+            graph,
+            cfg.srcdest.as_deref(),
+            catalog,
+            cfg.pacman_conf.as_deref(),
+        );
+        let (class, mut notes, diagnosis) =
+            diagnosis::classify_sync(&report, absorb_wait(graph, idx), catalog);
+        if let Some(protected) = cfg.protected_profiles.get(name) {
+            if matches!(class, SyncClass::Rewritten) {
+                let srcinfo_failed = report.rows.iter().any(|row| match row {
+                    sync::DispositionRow::VersionSynced { srcinfo, .. }
+                    | sync::DispositionRow::ChecksumsRefreshed { srcinfo, .. } => srcinfo.failed(),
+                });
+                let result = if srcinfo_failed {
+                    Err("cannot check custom inputs because preparation did not regenerate .SRCINFO".into())
+                } else {
+                    protected.check(&recipe_dir.join(".SRCINFO"))
+                };
+                if let Err(error) = result {
+                    return PackagePrep {
+                        plan: NodePlan::Refuse {
+                            reason: "custom-profile-preparation-conflict".into(),
+                        },
+                        log: vec![format!(
+                            "{name}: {error}; adjust the profile and start a fresh plan, or use --no-sync to keep its authored inputs"
+                        )],
+                        diagnosis: None,
+                    };
+                }
+            }
+        }
+        log.append(&mut notes);
+        match class {
+            SyncClass::Defer(reason) => {
+                return PackagePrep {
+                    plan: NodePlan::Defer {
+                        reason: reason.to_string(),
+                    },
+                    log,
+                    diagnosis,
+                };
+            }
+            SyncClass::Refuse(class) => {
+                return PackagePrep {
+                    plan: NodePlan::Refuse {
+                        reason: class.key().to_string(),
+                    },
+                    log,
+                    diagnosis,
+                };
+            }
+            SyncClass::Rewritten => skip_allowed = false,
+            SyncClass::Continue => {}
+        }
+    }
+
+    // ── 3. moved sources invalidate any claim too ──────────────────────────
+    let final_sources = recipe_sources(recipe_dir);
+    if final_sources.is_err() {
+        let rewritten = if cfg.no_sync { "" } else { "rewritten " };
+        log.push(format!(
+            "{name}: cannot evaluate the {rewritten}PKGBUILD source array — freshness is unverifiable; this run will not skip"
+        ));
+        skip_allowed = false;
+    }
+
+    // ── 4. the skip claim (§B.8) ───────────────────────────────────────────
+    let policy = if !skip_allowed {
+        SkipPolicy::Ineligible
+    } else if drifted {
+        SkipPolicy::ToolchainRebuild
+    } else {
+        SkipPolicy::Allowed
+    };
+    let (plan, diagnosis) = skip_decision(
+        recipe_dir,
+        name,
+        state_dir,
+        cfg,
+        policy,
+        graph,
+        idx,
+        &mut log,
+        final_sources.as_deref().ok(),
+    );
+    PackagePrep {
+        plan,
+        log,
+        diagnosis,
+    }
+}
+
+/// The selection a whole-set pass uses (`-Syu`/`-Su`, contract §B.4): the
+/// explicit targets/ranges when given, else every recipe in canonical build
+/// order.
+pub fn pass_selection(
+    ctx: &Ctx<'_>,
+    inv: &Invocation,
+    world: Option<&crate::world::InstalledWorld>,
+) -> Result<Selection, String> {
+    if inv.targets.is_empty() && inv.ranges.is_empty() {
+        let mut selection = Selection {
+            listed: Vec::new(),
+            closure_size: 0,
+            expansion_added: 0,
+            notes: Vec::new(),
+            // A whole-set pass is not a leaf selection; `--leaf` cannot reach
+            // this branch (it needs a non-empty selection, §B.8).
+            leaf: false,
+            prerequisites_added: Vec::new(),
+            expansion_skipped: Vec::new(),
+        };
+        for idx in ctx.graph.order() {
+            selection.listed.push((
+                selection.listed.len() + 1,
+                ctx.graph.record(*idx).id.clone(),
+            ));
+        }
+        selection.closure_size = selection.listed.len();
+        Ok(selection)
+    } else {
+        select::build_selection(ctx, &inv.targets, &inv.ranges, inv.leaf, world)
+            .map_err(|e| e.message)
+    }
+}
+
+/// The transitive build-order prerequisites of a selection that the
+/// selection does not already contain, in canonical build order.
+///
+/// A build selection expands toward its CONSUMERS (§C.2); nothing used to
+/// expand it toward its prerequisites, so `gsa -S app` planned
+/// `app build-install ok` and then died in makepkg's
+/// `Missing dependencies: -> lib` after the run had promised "each package
+/// installed before its consumers compile" (blind-review 2026-11-11,
+/// packaging-novice). `--leaf` is exempt by definition: it builds exactly
+/// what was named.
+///
+/// The installed boundary STOPS the walk (contract §C.3): an installed
+/// prerequisite is never added, never rebuilt, and its own prerequisites are
+/// not installed on the strength of this expansion. Rebuilding a seed cannot
+/// need a package this host already satisfies as a prerequisite, so the
+/// uninstalled cone *behind* an installed prerequisite belongs to that
+/// package's own maintenance, not to this selection.
+pub fn prerequisite_candidates(
+    ctx: &crate::select::Ctx<'_>,
+    selection: &Selection,
+    leaf: bool,
+    installed: &gsa_install::LocalDb,
+) -> Result<Vec<usize>, String> {
+    if leaf || selection.listed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let graph = ctx.graph;
+    let selected: std::collections::BTreeSet<usize> = selection
+        .listed
+        .iter()
+        .filter_map(|(_, id)| graph.index_of(id.as_str()))
+        .collect();
+    let mut seen = selected.clone();
+    let mut additions = Vec::new();
+    let mut frontier: Vec<usize> = selected.iter().copied().collect();
+    while let Some(idx) = frontier.pop() {
+        for prereq in graph.prerequisites(idx) {
+            if seen.contains(&prereq) {
+                continue;
+            }
+            let provider = graph.record(prereq);
+            let installed_already = match ctx
+                .project
+                .topology
+                .requirements(graph.record(idx).id.as_str(), provider.id.as_str())
+            {
+                Some(atoms) => crate::external::edge_satisfied(installed, atoms)?,
+                None => crate::world::output_names(ctx.db, provider)
+                    .iter()
+                    .any(|name| installed.get(name).is_some()),
+            };
+            if installed_already {
+                // A different consumer may require another split or version.
+                continue;
+            }
+            seen.insert(prereq);
+            additions.push(prereq);
+            frontier.push(prereq);
+        }
+    }
+    additions.sort_by_key(|idx| graph.position(*idx));
+    Ok(additions)
+}
+
+/// One stale-set row: the decision AND the evidence it was made on, computed
+/// once so `-Qu` renders exactly what `-Su` planned (rule 72 — a view never
+/// re-derives the decision).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StaleRow {
+    pub id: RecipeId,
+    /// The recipe's canonical tracked version (`[epoch:]pkgver-pkgrel`).
+    pub tracked: String,
+    /// The oldest INSTALLED output's version, when any output is installed.
+    pub installed: Option<String>,
+    /// The newest complete built instance's key, when one exists.
+    pub built: Option<String>,
+}
+
+/// The `-Su` stale set (contract §B.3 `-Qu` / §B.4 `-Su`): recipes whose
+/// tracked (committed) version moved past what the host actually HAS.
+///
+/// The reference point is the INSTALLED record whenever any of the recipe's
+/// outputs is installed, and only then the newest complete built instance:
+/// measuring against the archive alone let a refused install vanish from
+/// `-Qu`/`-Su` — the archive read as "built", so no row ever asked for the
+/// install that was refused and the host stayed behind for good. A recipe
+/// with no installed output and no built instance is NOT stale (fresh builds
+/// use an explicit selection). `vercmp` disagreement — in either direction —
+/// is not stale (never invent movement).
+pub fn stale_set(
+    root: &Path,
+    graph: &Graph<'_>,
+    db: &gsa_recipe::RecipeDb,
+    installed: &gsa_install::localdb::LocalDb,
+    ids: &[RecipeId],
+) -> Vec<StaleRow> {
+    let mut stale = Vec::new();
+    for id in ids {
+        let idx = match graph.index_of(id.as_str()) {
+            Some(idx) => idx,
+            None => continue,
+        };
+        let Some(meta) = db.get(id.as_str()) else {
+            continue;
+        };
+        let (tracked, built) = if root.as_os_str().is_empty() {
+            // Catalog reports have published metadata and no staged recipe.
+            let Some(tracked) = meta.srcinfo.as_ref().and_then(|info| info.full_version()) else {
+                continue;
+            };
+            (tracked, None)
+        } else {
+            // A live sync may rewrite pkgver after RecipeDb was loaded.
+            let recipe_dir = root.join(&graph.record(idx).path);
+            let Ok((pv, pr)) = freshness::current_version_key(&recipe_dir) else {
+                continue;
+            };
+            let discovery = freshness::discover_newest_complete_set(&recipe_dir);
+            let built = if discovery.status() == freshness::DiscoveryStatus::Complete {
+                discovery.version_key
+            } else {
+                None
+            };
+            (format!("{pv}-{pr}"), built)
+        };
+        let mut installed_version: Option<String> = None;
+        for pkgname in meta.pkgnames() {
+            let Some(pkg) = installed.get(&pkgname) else {
+                continue;
+            };
+            // The OLDEST installed output is the row's evidence and the
+            // comparison's operand: one output left behind is the recipe
+            // being behind, and split outputs share a version in practice.
+            let older = match &installed_version {
+                None => true,
+                Some(current) => {
+                    matches!(sync::vercmp(&pkg.version, current), Some(n) if n < 0)
+                }
+            };
+            if older {
+                installed_version = Some(pkg.version.clone());
+            }
+        }
+        let is_stale = match &installed_version {
+            Some(installed) => {
+                matches!(sync::vercmp(&tracked, installed), Some(n) if n > 0)
+            }
+            // No installed output: the built set is the only evidence. A
+            // recipe with neither is never stale (explicit selection).
+            None => match &built {
+                Some(built) => matches!(sync::vercmp(&tracked, built), Some(n) if n > 0),
+                None => false,
+            },
+        };
+        if is_stale {
+            stale.push(StaleRow {
+                id: id.clone(),
+                tracked,
+                installed: installed_version,
+                built,
+            });
+        }
+    }
+    stale
+}
+
+/// Evidence from the same compiler-family ladder the lane uses (§B.11).
+pub(crate) enum CompilerFamily {
+    Resolved(gsa_model::toolchain::Toolchain),
+    Ambiguous(String),
+    Unreadable(String),
+}
+
+impl CompilerFamily {
+    pub(crate) fn refusal(&self) -> Option<(&'static str, &str)> {
+        match self {
+            Self::Resolved(_) => None,
+            Self::Ambiguous(detail) => Some(("toolchain-ambiguous", detail)),
+            Self::Unreadable(detail) => Some(("toolchain-identity", detail)),
+        }
+    }
+}
+
+pub(crate) fn resolve_toolchain(
+    pkg: &str,
+    declared: Option<gsa_model::toolchain::Toolchain>,
+    recipe_dir: &Path,
+) -> CompilerFamily {
+    let profile = match gsa_model::custom_build::read_policy(recipe_dir) {
+        Ok(policy) => policy,
+        Err(error) => return CompilerFamily::Unreadable(error),
+    };
+    let source = match gsa_model::read::required(&recipe_dir.join("PKGBUILD")) {
+        Ok(source) => source,
+        Err(error) => return CompilerFamily::Unreadable(error),
+    };
+    match toolchain::select(
+        pkg,
+        gsa_model::toolchain::override_value().or(profile.and_then(|policy| policy.toolchain)),
+        declared,
+        &source,
+    ) {
+        Ok(selected) => CompilerFamily::Resolved(selected.toolchain),
+        Err(error) => CompilerFamily::Ambiguous(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::args::{parse, Parsed};
+
+    #[test]
+    fn inferred_prerequisite_reorders_two_already_selected_recipes() {
+        let topology = gsa_topo::parse_topology(
+            "app|packages/app|stable|provider\nprovider|packages/provider|stable|\n",
+            "fixture",
+            &gsa_topo::ConstProbe(true),
+        )
+        .unwrap();
+        let graph = Graph::build(&topology.records).unwrap();
+        let app = RecipeId::new("app").unwrap();
+        let provider = RecipeId::new("provider").unwrap();
+        let mut selection = Selection {
+            listed: vec![(1, app.clone()), (2, provider.clone())],
+            closure_size: 2,
+            expansion_added: 0,
+            notes: Vec::new(),
+            leaf: false,
+            prerequisites_added: Vec::new(),
+            expansion_skipped: Vec::new(),
+        };
+        merge_prerequisites(&mut selection, &[], &graph);
+        assert_eq!(selection.listed, vec![(1, provider), (2, app)]);
+        assert!(selection.prerequisites_added.is_empty());
+    }
+
+    /// One skip MODE is an invariant of this seam, not only of the parser
+    /// (§B.8). `args::parse` refuses the both-set spelling at parse time
+    /// (rc 2); an Invocation built directly must be refused with the SAME
+    /// wording here — never resolved by silent precedence.
+    #[test]
+    fn pass_config_refuses_both_skip_claims() {
+        let argv: Vec<String> = ["-B", "--skip"].iter().map(|s| s.to_string()).collect();
+        let Parsed::Invoke(mut inv) = parse(&argv).expect("--skip alone parses") else {
+            panic!("expected an invocation");
+        };
+        // Construct the parse-unreachable both-set state directly.
+        inv.skip_built = true;
+        let err = match pass_config(&inv) {
+            Err(e) => e,
+            Ok(_) => panic!("both skip claims must be refused"),
+        };
+        assert_eq!(
+            err,
+            "cannot combine --skip with --skip-built (pick one skip claim: --skip is freshness-gated, --skip-built is the built-set claim)"
+        );
+    }
+
+    #[test]
+    fn no_sync_builds_catalog_snapshot_from_the_staged_recipe() {
+        let dir =
+            std::env::temp_dir().join(format!("gsa-cli-catalog-no-sync-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pkgbuild = concat!(
+            "pkgname=snapshot\npkgver=1\npkgrel=1\n",
+            "source=('git+https://example.invalid/snapshot.git",
+            "#commit=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')\n",
+        );
+        std::fs::write(dir.join("PKGBUILD"), pkgbuild).unwrap();
+        let id = RecipeId::new("snapshot").unwrap();
+        let records = [gsa_model::TopologyRecord {
+            id: id.clone(),
+            path: "packages/snapshot".to_string(),
+            groups: Vec::new(),
+            edges: Vec::new(),
+            tags: Vec::new(),
+            source_line: 1,
+        }];
+        let graph = Graph::build(&records).unwrap();
+        let cfg = PassConfig {
+            skip_mode: None,
+            tolerance: 1,
+            no_sync: true,
+            notes: Vec::new(),
+            srcdest: None,
+            workspace: None,
+            catalog: [(
+                id.to_string(),
+                crate::catalog::RecipePolicy {
+                    mode: gsa_topo::UpdateMode::WeeklySnapshot,
+                    stock: Vec::new(),
+                    has_stock_mapping: false,
+                    staged_version: None,
+                },
+            )]
+            .into(),
+            external: Default::default(),
+            protected_profiles: Default::default(),
+            pacman_conf: None,
+        };
+        let prepared = prepare_one(&dir, &dir.join("state"), &graph, 0, &id, &dir, &cfg);
+        let staged = std::fs::read_to_string(dir.join("PKGBUILD")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            matches!(prepared.plan, NodePlan::Build { .. }),
+            "{:?}",
+            prepared.log
+        );
+        assert_eq!(staged, pkgbuild);
+    }
+
+    /// Split-output pin (rule 25(d), §E.3 gap-G1 `<consumer-id>`): the
+    /// forced-rebuild marker rides the RECIPE-id key the write side stages
+    /// (a consumer whose ELF-owning pkgname differs from its recipe id) —
+    /// the freshness gate reads exactly that key, so the pending repair
+    /// outranks every freshness claim instead of leaking unseen.
+    #[test]
+    fn a_pending_abi_repair_marker_forces_the_rebuild_by_recipe_id() {
+        use gsa_model::TopologyRecord;
+        let dir =
+            std::env::temp_dir().join(format!("gsa-cli-prepare-marker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = dir.join("state");
+        std::fs::create_dir_all(state.join("abi-repair")).unwrap();
+        std::fs::write(
+            state.join("abi-repair").join("consumer-app"),
+            "provider=libs-git\n",
+        )
+        .unwrap();
+        let records = vec![TopologyRecord {
+            id: RecipeId::new("consumer-app").unwrap(),
+            path: "git/consumer-app".to_string(),
+            groups: Vec::new(),
+            edges: Vec::new(),
+            tags: Vec::new(),
+            source_line: 1,
+        }];
+        let graph = Graph::build(&records).unwrap();
+        let cfg = PassConfig {
+            skip_mode: Some(SkipMode::Skip),
+            tolerance: 1,
+            no_sync: true,
+            notes: Vec::new(),
+            srcdest: None,
+            workspace: None,
+            catalog: Default::default(),
+            external: Default::default(),
+            protected_profiles: Default::default(),
+            pacman_conf: None,
+        };
+        let mut log = Vec::new();
+        let (plan, _) = skip_decision(
+            &dir.join("recipe"),
+            "consumer-app",
+            &state,
+            &cfg,
+            SkipPolicy::Allowed,
+            &graph,
+            0,
+            &mut log,
+            None,
+        );
+        assert_eq!(
+            plan,
+            NodePlan::Build {
+                reason: "abi-repair-pending".to_string()
+            },
+            "a recipe-id-keyed pending marker outranks every freshness claim: {log:?}"
+        );
+        assert!(
+            matches!(
+                resolve_toolchain("missing-pkg", None, &dir),
+                CompilerFamily::Unreadable(_)
+            ),
+            "missing/unreadable PKGBUILD must not silently collapse to gcc"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

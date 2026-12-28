@@ -1,0 +1,27 @@
+//! `gsa-build` — makepkg orchestration (`docs/design/gsa-contract.md` §K.1;
+//! docs/plans/plan-native-pm.md §3.1 "gsa-build: makepkg orchestration").
+//!
+//! - [`lane`]: the `--lane-job` child entry — one package, one result file.
+//! - [`makepkg`]: the makepkg argv/env contract (checksums/PGP never
+//!   weakened, `GSA_BUILD_JOBS` exported, `MAKEFLAGS`/`NINJAFLAGS` rewritten).
+//! - [`prereq`]: the host binaries a build cannot start without (the
+//!   pre-dispatch half of makepkg's own `check_software` refusal).
+//! - [`shim`]: the `PACMAN` shim routing makepkg's own dependency installs
+//!   through one transaction lock and `sudo -n` (the engine never prompts).
+//! - [`clean`]: prune strength 1 (`-Bc`/`-Mc`): `src/`/`pkg/`/`build/` trees
+//!   and the selection's archives.
+
+pub mod clean;
+pub mod lane;
+pub mod makepkg;
+pub mod prereq;
+pub mod shim;
+
+/// Per-package build log location under the state root (contract §J.1: logs
+/// live under the state root; §K.1 writes them through the ownership gate).
+/// The path layout itself lives in `gsa-model` (one home — the supervisor's
+/// `<run>/<pkg>.started` lane-state markers resolve the same path).
+pub use gsa_model::log_path;
+
+/// Find a development workspace or the boundary of a retired store.
+pub use gsa_model::config::find_root;

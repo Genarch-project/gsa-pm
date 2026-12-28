@@ -1,0 +1,16 @@
+[package]
+name = "gsa-topo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Strict loaders for gsa.toml, build-defaults.conf, abi-exclusions.conf and user sets"
+
+[dependencies]
+gsa-model = { workspace = true }
+gsa-recipe = { workspace = true }
+serde = { workspace = true }
+toml = "0.8"
+
+[dev-dependencies]
+gsa-graph = { workspace = true }
