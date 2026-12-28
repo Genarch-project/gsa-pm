@@ -60,8 +60,8 @@ immediately if it was exposed.
 
 ## Reporting
 
-Report a suspected secret, malicious recipe change, unsafe install behavior,
-or source-integrity issue privately to the
-[maintainer](mailto:jixianqiang1540@gmail.com). Include the affected GSA
-version, relevant recipe revision, and reproduction details with credentials
-and private paths removed. Keep sensitive material out of public issues.
+Use the [Genarch private reporting channel](https://github.com/Genarch-project/.github/blob/main/SECURITY.md)
+for suspected credential exposure, malicious recipe changes, unsafe install
+behavior, or source-integrity issues. Include the affected GSA version, relevant
+recipe revision, and reproduction details with credentials and private paths
+removed.

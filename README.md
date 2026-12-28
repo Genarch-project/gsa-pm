@@ -42,7 +42,7 @@ and run `./target/release/gsa --help`.
 - [Crate map](crates/README.md) describes where implementation responsibilities live.
 - [Design docs](docs/design/README.md) include the authoritative [engine contract](docs/design/gsa-contract.md).
 - [Security](SECURITY.md) describes recipe trust, privilege, and private reporting.
-- [Code of conduct](CODE_OF_CONDUCT.md) applies to project participation.
+- [Genarch code of conduct](https://github.com/Genarch-project/.github/blob/main/CODE_OF_CONDUCT.md) applies to project participation.
 
 ## License
 

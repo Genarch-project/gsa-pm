@@ -6,17 +6,15 @@ labels: ''
 assignees: ''
 ---
 
-<!-- A guide, not a form to satisfy. Delete any heading that does not apply. -->
+## Affected area
 
-## Which half is it?
+- [ ] GSA engine
+- [ ] Package recipe or topology
+- [ ] Unsure
 
-- [ ] The engine (`crates/`, `tests/`, `tools/` — this repository)
-- [ ] The recipes, topology or build order (`Genarch-project/gsa-recipe`)
-- [ ] Not sure — here is what I ran and what came out
-
-Recipes are not authoritative here; if the bug is a `PKGBUILD` or a
-`gsa.toml` record, the other repository owns it. If the engine did
-the wrong thing *because* of a recipe, say so — that is an engine bug.
+Report problems with a `PKGBUILD` or recipe metadata in
+[gsa-recipe](https://github.com/Genarch-project/gsa-recipe/issues).
+If the engine handles a recipe incorrectly, include the recipe ID here.
 
 ## What did you run, and what happened?
 
@@ -40,15 +38,14 @@ record from `gsa -Mh --show <run-id>` or a captured `--machine` run):
 ```
 pacman -Q gsa-pm
 uname -r
-pacman -Qm | head        # only if a house package is involved
 ```
 
-## Anything that changes engine behaviour underneath it
+## Relevant configuration
 
-`GSA_*` inputs you set, a `/etc/gsa` or `~/.config/gsa` edit, a `project` key
-pointing at a checkout, `--build-dir`/`--state-dir`, a compiler or makepkg
-change. `gsa --help` lists the input roster; check there rather than guessing
-at a name.
+Include any GSA configuration changes, a local recipe checkout, a custom
+build or state directory, and toolchain changes if they affect the issue.
+Include the versions of any directly affected packages.
 
-<!-- Do not paste credentials, tokens, private source URLs or anything from a
-     machine you do not own. Redact build-path prefixes if they matter. -->
+Redact credentials, private source URLs, and sensitive paths from output.
+
+For a suspected vulnerability, follow the [private reporting policy](https://github.com/Genarch-project/gsa-pm/blob/main/SECURITY.md).
